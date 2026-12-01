@@ -278,7 +278,7 @@ if (NOT MSVC AND ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" OR "${CMAKE_CXX_COMP
     if (NOT MINGW)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall" )
     endif ()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-reorder" )
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-reorder -Wno-overloaded-virtual" )
 
     # On GCC and Clang, no return from a non-void function is a warning only. Here, we make it an error.
     add_compile_options(-Werror=return-type)
@@ -371,6 +371,9 @@ if(MSVC)
     set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} /LTCG")
     set(CMAKE_MODULE_LINKER_FLAGS_RELEASE "${CMAKE_MODULE_LINKER_FLAGS_RELEASE} /LTCG")
     message(STATUS "preFlight: Enabled Link-Time Optimization for Release builds (MSVC /GL + /LTCG)")
+elseif("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    # GCC 16 ICEs in ggc_collect compiling PCH/templates with -flto.
+    message(STATUS "preFlight: Skipping Link-Time Optimization on GCC ${CMAKE_CXX_COMPILER_VERSION}")
 elseif(CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUXX OR "${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang")
     # GCC/Clang: Link-Time Optimization (-flto)
     # Only set if CMAKE_BUILD_TYPE is Release (for single-config generators)
@@ -399,6 +402,13 @@ elseif(CMAKE_COMPILER_IS_GNUCC OR CMAKE_COMPILER_IS_GNUXX OR "${CMAKE_CXX_COMPIL
             message(STATUS "preFlight: Enabled Link-Time Optimization for Release builds (GCC -flto)")
         endif()
     endif()
+endif()
+
+# GCC 16 ICE at -O3 (ggc_collect / FPE in tcb::span and other templates).
+if("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    string(REPLACE "-O3" "-O2" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
+    string(REPLACE "-O3" "-O2" CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}")
+    message(STATUS "preFlight: GCC ${CMAKE_CXX_COMPILER_VERSION} ICEs at -O3; using -O2 for Release")
 endif()
 
 set(LIBDIR_BIN ${CMAKE_CURRENT_BINARY_DIR}/src)

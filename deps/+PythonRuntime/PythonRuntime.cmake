@@ -89,17 +89,77 @@ else ()
         set(_nproc 4)
     endif ()
 
+    # Python 3.14 cannot build _ssl against OpenSSL 4 (SSLv3/TLSv1 methods removed;
+    # CPython only added OpenSSL 4 support in 3.15). Distros such as Arch/CachyOS
+    # already ship a side-by-side OpenSSL 3 for this reason. Prefer that when the
+    # default libssl is 4.x, otherwise `make install` fails looking for
+    # Modules/_ssl.cpython-*.so after the module is renamed _ssl_failed.*.so.
+    set(_py_pkg_config_path "$ENV{PKG_CONFIG_PATH}")
+    set(_py_openssl_ver "")
+    find_program(_py_pkg_config NAMES pkg-config pkgconf)
+    if (_py_pkg_config)
+        execute_process(
+            COMMAND ${_py_pkg_config} --modversion openssl
+            OUTPUT_VARIABLE _py_openssl_ver
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+    endif ()
+    if (NOT _py_openssl_ver AND EXISTS "/usr/include/openssl/opensslv.h")
+        file(STRINGS "/usr/include/openssl/opensslv.h" _py_openssl_major_line
+             REGEX "^[ \t]*#[ \t]*define[ \t]+OPENSSL_VERSION_MAJOR[ \t]+")
+        if (_py_openssl_major_line)
+            string(REGEX REPLACE ".*OPENSSL_VERSION_MAJOR[ \t]+([0-9]+).*" "\\1"
+                   _py_openssl_ver "${_py_openssl_major_line}")
+            set(_py_openssl_ver "${_py_openssl_ver}.0.0")
+        endif ()
+    endif ()
+
+    if (_py_openssl_ver VERSION_GREATER_EQUAL 4)
+        set(_py_openssl3_pcdir "")
+        foreach (_py_pcdir
+            /usr/lib/openssl-3/pkgconfig
+            /usr/lib64/openssl-3/pkgconfig
+            /usr/local/lib/openssl-3/pkgconfig
+            /usr/local/lib64/openssl-3/pkgconfig
+        )
+            if (EXISTS "${_py_pcdir}/openssl.pc")
+                set(_py_openssl3_pcdir "${_py_pcdir}")
+                break()
+            endif ()
+        endforeach ()
+        if (NOT _py_openssl3_pcdir)
+            message(FATAL_ERROR
+                "Python ${_py_version} cannot build the _ssl module against OpenSSL ${_py_openssl_ver}. "
+                "Install OpenSSL 3 development files (Arch/CachyOS: pacman -S openssl-3) and re-run.")
+        endif ()
+        if (_py_pkg_config_path)
+            set(_py_pkg_config_path "${_py_openssl3_pcdir}:${_py_pkg_config_path}")
+        else ()
+            set(_py_pkg_config_path "${_py_openssl3_pcdir}")
+        endif ()
+        message(STATUS "Python runtime: OpenSSL ${_py_openssl_ver} is too new; using OpenSSL 3 via ${_py_openssl3_pcdir}")
+    endif ()
+
+    set(_py_configure_cmd ./configure)
+    if (_py_pkg_config_path)
+        set(_py_configure_cmd ${CMAKE_COMMAND} -E env "PKG_CONFIG_PATH=${_py_pkg_config_path}" ./configure)
+    endif ()
+
     ExternalProject_Add(dep_PythonRuntime
         URL             "${_py_url}"
         URL_HASH        SHA256=${_py_hash}
         DOWNLOAD_DIR    ${${PROJECT_NAME}_DEP_DOWNLOAD_DIR}/PythonRuntime
         BUILD_IN_SOURCE ON
-        CONFIGURE_COMMAND ./configure
+        CONFIGURE_COMMAND ${_py_configure_cmd}
             --prefix=${_py_destdir}
             --enable-shared
             --disable-test-modules
             "LDFLAGS=-Wl,-rpath,\\$$ORIGIN"
         BUILD_COMMAND make -j${_nproc}
         INSTALL_COMMAND make install
+        COMMAND ${CMAKE_COMMAND} -E env
+            "LD_LIBRARY_PATH=${_py_destdir}/lib"
+            "${_py_destdir}/bin/python3" -c "import ssl"
     )
 endif ()

@@ -35,6 +35,7 @@
 #include "BoundingBox.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
+#include "libslic3r/ExtrusionRole.hpp"
 #include "libslic3r/LayerRegion.hpp"
 #include "libslic3r/PerimeterGenerator.hpp"
 
@@ -1080,35 +1081,38 @@ void apply_color_mix_overhang_collection(ExtrusionEntityCollection &collection,
     collection.entities.swap(kept);
 }
 
-// Distance each coextruded tool's wall moves off the nominal path. Two tools sit on
-// opposite ends of a line. A third tool sits off the midpoint of that pair, perpendicular
-// to the line. rotation_deg spins the whole arrangement.
+// The first coex tool stays on the original wall. The second translates by about
+// half a line width along the rotation line. A third tool translates the same
+// distance perpendicular to that line, so two partners sit outward in different
+// directions. rotation_deg spins the arrangement.
 Vec2d coex_wall_shift_mm(int filament, const std::vector<int> &tools, uint8_t count, float rotation_deg,
                          float nozzle_mm)
 {
     if (count < 2 || tools.size() < 2)
         return Vec2d::Zero();
-    const float reach = std::clamp(0.55f * nozzle_mm, 0.15f, 0.5f);
+    if (filament == tools[0])
+        return Vec2d::Zero();
+    const float reach = std::clamp(0.5f * nozzle_mm, 0.15f, 0.5f);
     const double rad = double(rotation_deg) * (M_PI / 180.0);
     const Vec2d along(std::cos(rad), std::sin(rad));
-    const Vec2d across(-along.y(), along.x());
-    if (count >= 3 && tools.size() >= 3 && filament == tools[2])
-        return across * double(reach);
-    if (filament == tools[0])
-        return along * double(-reach);
     if (filament == tools[1])
         return along * double(reach);
+    if (count >= 3 && tools.size() >= 3 && filament == tools[2])
+        return Vec2d(-along.y(), along.x()) * double(reach);
     return Vec2d::Zero();
 }
 
 struct CoexShiftJob
 {
     const ExPolygons *area{nullptr};
-    // Tool offset in mm. The outer wall bulges along its own outward normal by the part of
-    // this vector that points outward. remove drops the bead instead, so another tool can
-    // print it once on this layer.
+    // Tool offset in mm. The first coex tool stays put; partner tools translate the
+    // painted shell (outer, inner, infill) by this vector. remove drops the bead
+    // instead, so another tool can print it once on this layer.
     Vec2d shift_mm{Vec2d::Zero()};
     bool remove{false};
+    // Inner perimeters and gap fill in a coex island are rehomed onto this layer's
+    // coex tool. Those jobs only match inner paths; outer jobs only match outer walls.
+    bool inner{false};
 };
 
 // Which coextruded tool owns this layer's single outer wall. Two tools alternate.
@@ -1124,58 +1128,52 @@ int coex_layer_tool(const std::vector<int> &tools, uint8_t count, size_t layer_i
     return tools[layer_id % size_t(n)];
 }
 
-int coex_shift_job_at(const Point &point, const std::vector<CoexShiftJob> &jobs)
+int coex_shift_job_at(const Point &point, const std::vector<CoexShiftJob> &jobs, bool inner)
 {
     for (size_t i = 0; i < jobs.size(); ++i)
-        if (jobs[i].area != nullptr && point_in_expolygons(*jobs[i].area, point))
+        if (jobs[i].inner == inner && jobs[i].area != nullptr && point_in_expolygons(*jobs[i].area, point))
             return int(i);
     return -1;
 }
 
-// Push the outer wall outward where this tool's offset points. Inward motion is dropped
-// so the bead does not slide into the inner walls, and the two colors do not share a face.
-void nudge_outer_wall(Polyline &polyline, const Vec2d &shift_mm, const ExPolygons &slices)
+bool is_coex_inner_path(const ExtrusionPath &path)
+{
+    if (path.polyline.size() < 2 || path.role().is_bridge())
+        return false;
+    if (path.role() == ExtrusionRole::GapFill)
+        return true;
+    return path.role().is_perimeter() && !path.role().is_external_perimeter() &&
+           !path.role().has(ExtrusionRoleModifier::Interlocking) &&
+           !path.role().has(ExtrusionRoleModifier::Serpentine);
+}
+
+// Translate a coex wall by the tool-offset vector. Inner walls move with the outer
+// wall so the shell stays nested; inward-only clipping used to hide this shift.
+void nudge_outer_wall(Polyline &polyline, const Vec2d &shift_mm, const ExPolygons & /*slices*/)
 {
     if (polyline.size() < 2 || shift_mm.squaredNorm() < 1e-8)
         return;
-    const bool closed = polyline.points.front() == polyline.points.back();
-    std::vector<Vec2d> normals(polyline.size(), Vec2d::Zero());
-    const size_t segment_count = closed ? polyline.size() - 1 : polyline.size();
-    for (size_t i = 1; i < segment_count; ++i)
+    const coord_t dx = coord_t(std::llround(scale_(shift_mm.x())));
+    const coord_t dy = coord_t(std::llround(scale_(shift_mm.y())));
+    if (dx == 0 && dy == 0)
+        return;
+    for (Point &point : polyline.points)
     {
-        const Vec2d normal = outward_normal(polyline.points[i - 1], polyline.points[i], slices);
-        normals[i - 1] += normal;
-        normals[i] += normal;
-    }
-    if (closed && polyline.size() > 2)
-    {
-        const Vec2d normal = outward_normal(polyline.points[polyline.size() - 2], polyline.points.back(), slices);
-        normals[polyline.size() - 2] += normal;
-        normals.front() += normal;
-        normals.back() = normals.front();
-    }
-    for (size_t i = 0; i < polyline.size(); ++i)
-    {
-        const double length = normals[i].norm();
-        if (length < 1e-8)
-            continue;
-        normals[i] /= length;
-        const double outward_mm = normals[i].dot(shift_mm);
-        if (outward_mm < 0.02)
-            continue;
-        const double distance = scale_(outward_mm);
-        polyline.points[i].x() += coord_t(std::llround(normals[i].x() * distance));
-        polyline.points[i].y() += coord_t(std::llround(normals[i].y() * distance));
+        point.x() += dx;
+        point.y() += dy;
     }
 }
 
-// True when `path` must be replaced by `out`. Only the outer wall moves. Inner walls
-// stay on the infill so the shell does not slide off the rest of the layer.
+// True when `path` must be replaced by `out`. Outer walls are shifted or dropped so
+// the layer's coex tool prints them once. Inner walls in the same island are dropped
+// here and re-emitted on that tool so the outer bead has the same filament inside.
 bool shift_coex_wall(ExtrusionPath &path, std::vector<ExtrusionPath> &out, const std::vector<CoexShiftJob> &jobs,
                      const ExPolygons &slices)
 {
     out.clear();
-    if (!path.role().is_external_perimeter() || path.role().is_bridge() || path.polyline.size() < 2)
+    const bool inner = is_coex_inner_path(path);
+    const bool outer = path.role().is_external_perimeter() && !path.role().is_bridge() && path.polyline.size() >= 2;
+    if ((!inner && !outer) || path.polyline.size() < 2)
         return false;
     std::vector<Point> samples;
     samples.reserve(path.polyline.size());
@@ -1204,11 +1202,11 @@ bool shift_coex_wall(ExtrusionPath &path, std::vector<ExtrusionPath> &out, const
     };
     std::vector<Run> pieces;
     Run current;
-    current.job = coex_shift_job_at(samples.front(), jobs);
+    current.job = coex_shift_job_at(samples.front(), jobs, inner);
     current.polyline.points.push_back(samples.front());
     for (size_t i = 1; i < samples.size(); ++i)
     {
-        const int job = coex_shift_job_at(samples[i], jobs);
+        const int job = coex_shift_job_at(samples[i], jobs, inner);
         if (job != current.job)
         {
             current.polyline.points.push_back(samples[i]);
@@ -1317,14 +1315,30 @@ void apply_coex_wall_shift_collection(ExtrusionEntityCollection &collection, con
     collection.entities.swap(kept);
 }
 
-// Copy the outer wall, still on its original path, for the other coextrusion tools.
-// The home tool is nudged in place afterwards. Partners are emitted later as extra
-// outer beads, so the infill underneath is never replaced.
+// Copy the outer wall, still on its original path, for the other coextrusion tools,
+// and the inner walls that will be rehomed onto this layer's coex tool so the outer
+// bead has the same filament to bond to. The home tool is nudged in place afterwards.
+// Partners and rehomed inner walls are emitted later as extra beads, so the infill
+// underneath is never replaced by a fresh perimeter shell.
 void capture_coex_partner_walls(Layer &layer, const std::vector<const Layer::ColorMixTopStripe *> &stripes)
 {
     layer.coex_partner_walls.clear();
+    layer.coex_anchor_stripes.clear();
     if (stripes.empty())
         return;
+
+    for (const Layer::ColorMixTopStripe *stripe : stripes)
+    {
+        if (stripe == nullptr || stripe->area.empty() || stripe->pattern.size() < 2)
+            continue;
+        Layer::CoexAnchorStripe anchor;
+        anchor.area = stripe->area;
+        anchor.tools = stripe->pattern;
+        anchor.coex_count = stripe->coex_count;
+        anchor.schedule = stripe->schedule;
+        anchor.rotation_deg = stripe->coex_rotation_deg;
+        layer.coex_anchor_stripes.push_back(std::move(anchor));
+    }
 
     auto stripe_at = [&](const Point &point) -> int
     {
@@ -1336,7 +1350,9 @@ void capture_coex_partner_walls(Layer &layer, const std::vector<const Layer::Col
 
     auto take_path = [&](const ExtrusionPath &path, int home_filament, int slice_index, int island_index)
     {
-        if (!path.role().is_external_perimeter() || path.role().is_bridge() || path.polyline.size() < 2)
+        const bool inner = is_coex_inner_path(path);
+        const bool outer = path.role().is_external_perimeter() && !path.role().is_bridge() && path.polyline.size() >= 2;
+        if (!inner && !outer)
             return;
 
         std::vector<Point> samples;
@@ -1392,9 +1408,7 @@ void capture_coex_partner_walls(Layer &layer, const std::vector<const Layer::Col
             const Layer::ColorMixTopStripe &stripe = *stripes[size_t(run.stripe)];
             Layer::CoexPartnerWall wall;
             wall.polyline = std::move(run.polyline);
-            wall.width = path.width();
-            wall.height = path.height();
-            wall.mm3_per_mm = path.mm3_per_mm();
+            wall.attrs = path.attributes();
             wall.home_filament = home_filament;
             wall.slice_index = slice_index;
             wall.island_index = island_index;
@@ -1402,6 +1416,7 @@ void capture_coex_partner_walls(Layer &layer, const std::vector<const Layer::Col
             wall.coex_count = stripe.coex_count;
             wall.rotation_deg = stripe.coex_rotation_deg;
             wall.schedule = stripe.schedule;
+            wall.inner = inner;
             layer.coex_partner_walls.push_back(std::move(wall));
         }
     };
@@ -1496,13 +1511,11 @@ void Layer::emit_coex_partner_walls()
         const int tool = coex_layer_tool(src.tools, src.coex_count, id(), src.schedule);
         if (tool < 0 || tool == src.home_filament)
             continue;
-        const bool reference = tool == src.tools.front();
         const float nozzle_mm = nozzles.values.empty()
                                     ? 0.4f
                                     : float(nozzles.values[size_t(std::min(tool, int(nozzles.values.size()) - 1))]);
-        const Vec2d shift = reference ? Vec2d::Zero()
-                                      : coex_wall_shift_mm(tool, src.tools, src.coex_count, src.rotation_deg, nozzle_mm);
-        if (!reference && shift.squaredNorm() < 1e-8)
+        const Vec2d shift = coex_wall_shift_mm(tool, src.tools, src.coex_count, src.rotation_deg, nozzle_mm);
+        if (!src.inner && shift.squaredNorm() < 1e-8)
             continue;
         int dest = -1;
         for (size_t i = 0; i < m_regions.size(); ++i)
@@ -1520,12 +1533,239 @@ void Layer::emit_coex_partner_walls()
         if (polyline.size() < 2)
             continue;
         bucket_for(src.slice_index, src.island_index, dest)
-            ->entities.push_back(new ExtrusionPath(
-                std::move(polyline),
-                ExtrusionAttributes(ExtrusionRole::ExternalPerimeter,
-                                    ExtrusionFlow(src.mm3_per_mm, src.width, src.height))));
+            ->entities.push_back(new ExtrusionPath(std::move(polyline), src.attrs));
     }
     coex_partner_walls.clear();
+}
+
+void Layer::rehome_coex_infill()
+{
+    if (coex_anchor_stripes.empty())
+        return;
+
+    const ConfigOptionFloats &nozzles = object()->print()->config().nozzle_diameter;
+    auto nozzle_for = [&](int tool) -> float
+    {
+        if (nozzles.values.empty())
+            return 0.4f;
+        return float(nozzles.values[size_t(std::min(std::max(tool, 0), int(nozzles.values.size()) - 1))]);
+    };
+
+    auto region_for_tool = [&](int filament) -> int
+    {
+        if (filament < 0)
+            return -1;
+        const int want = filament + 1;
+        int fallback = -1;
+        for (size_t i = 0; i < m_regions.size(); ++i)
+        {
+            const auto &cfg = m_regions[i]->region().config();
+            if (cfg.solid_infill_extruder.value == want)
+                return int(i);
+            if (fallback < 0 && (cfg.infill_extruder.value == want || cfg.perimeter_extruder.value == want))
+                fallback = int(i);
+        }
+        return fallback;
+    };
+
+    auto skip_role = [](const ExtrusionRole &role)
+    {
+        if (role.is_bridge() || role.is_external_perimeter())
+            return true;
+        if (role.is_perimeter() && role != ExtrusionRole::GapFill)
+            return true;
+        if (role.has(ExtrusionRoleModifier::Ironing))
+            return true;
+        return !role.is_infill() && role != ExtrusionRole::GapFill;
+    };
+
+    struct Bucket
+    {
+        int slice{0};
+        int island{0};
+        int region{0};
+        ExtrusionEntityCollection *collection{nullptr};
+    };
+    std::vector<Bucket> buckets;
+    auto bucket_for = [&](int slice, int island, int region) -> ExtrusionEntityCollection *
+    {
+        for (const Bucket &bucket : buckets)
+            if (bucket.slice == slice && bucket.island == island && bucket.region == region)
+                return bucket.collection;
+        auto *collection = new ExtrusionEntityCollection();
+        collection->no_sort = true;
+        LayerRegion *dest = get_region(region);
+        const uint32_t begin = uint32_t(dest->m_fills.entities.size());
+        dest->m_fills.entities.push_back(collection);
+        if (slice >= 0 && size_t(slice) < lslices_ex.size())
+        {
+            LayerSlice &lslice = lslices_ex[size_t(slice)];
+            if (island >= 0 && size_t(island) < lslice.islands.size())
+                lslice.islands[size_t(island)].add_fill_range(
+                    LayerExtrusionRange{uint32_t(region), {begin, begin + 1}});
+        }
+        buckets.push_back(Bucket{slice, island, region, collection});
+        return collection;
+    };
+
+    auto emit_piece = [&](int slice, int island, int dest, Polyline &&pl, const ExtrusionAttributes &attrs,
+                          bool oriented)
+    {
+        if (pl.size() < 2 || dest < 0)
+            return;
+        if (oriented)
+            bucket_for(slice, island, dest)->entities.push_back(new ExtrusionPathOriented(std::move(pl), attrs));
+        else
+            bucket_for(slice, island, dest)->entities.push_back(new ExtrusionPath(std::move(pl), attrs));
+    };
+
+    auto split_path = [&](const ExtrusionPath &path, int current_region, int slice, int island,
+                          std::vector<ExtrusionPath> &kept) -> bool
+    {
+        if (skip_role(path.role()) || path.polyline.size() < 2)
+            return false;
+        const ExtrusionAttributes attrs = path.attributes();
+        Polylines remaining{path.polyline};
+        bool moved = false;
+        for (const CoexAnchorStripe &stripe : coex_anchor_stripes)
+        {
+            const int tool = coex_layer_tool(stripe.tools, stripe.coex_count, id(), stripe.schedule);
+            const int dest = region_for_tool(tool);
+            if (tool < 0 || stripe.area.empty())
+                continue;
+            const Vec2d shift = coex_wall_shift_mm(tool, stripe.tools, stripe.coex_count, stripe.rotation_deg,
+                                                   nozzle_for(tool));
+            const bool rehome = dest >= 0 && dest != current_region;
+            if (!rehome && shift.squaredNorm() < 1e-8)
+                continue;
+            Polylines next_remaining;
+            next_remaining.reserve(remaining.size());
+            for (Polyline &pl : remaining)
+            {
+                if (pl.size() < 2)
+                    continue;
+                Polylines inside = intersection_pl(pl, stripe.area);
+                Polylines outside = diff_pl(pl, stripe.area);
+                for (Polyline &piece : inside)
+                {
+                    if (piece.size() < 2)
+                        continue;
+                    nudge_outer_wall(piece, shift, lslices);
+                    if (piece.size() < 2)
+                        continue;
+                    if (rehome)
+                    {
+                        emit_piece(slice, island, dest, std::move(piece), attrs, !path.can_reverse());
+                        moved = true;
+                    }
+                    else
+                    {
+                        next_remaining.push_back(std::move(piece));
+                        moved = true;
+                    }
+                }
+                for (Polyline &piece : outside)
+                    if (piece.size() >= 2)
+                        next_remaining.push_back(std::move(piece));
+            }
+            remaining = std::move(next_remaining);
+        }
+        if (!moved)
+            return false;
+        kept.reserve(remaining.size());
+        for (Polyline &pl : remaining)
+            if (pl.size() >= 2)
+                kept.emplace_back(std::move(pl), attrs);
+        return true;
+    };
+
+    auto append_kept = [](ExtrusionEntitiesPtr &rebuilt, std::vector<ExtrusionPath> &kept, bool oriented)
+    {
+        for (ExtrusionPath &piece : kept)
+        {
+            if (oriented)
+                rebuilt.push_back(new ExtrusionPathOriented(std::move(piece.polyline), piece.attributes()));
+            else
+                rebuilt.push_back(new ExtrusionPath(std::move(piece)));
+        }
+    };
+
+    for (size_t slice_index = 0; slice_index < lslices_ex.size(); ++slice_index)
+    {
+        LayerSlice &lslice = lslices_ex[slice_index];
+        for (size_t island_index = 0; island_index < lslice.islands.size(); ++island_index)
+        {
+            LayerIsland &island = lslice.islands[island_index];
+            const size_t n_ranges = island.fills.size();
+            for (size_t ri = 0; ri < n_ranges; ++ri)
+            {
+                const LayerExtrusionRange range = island.fills[ri];
+                if (range.region() >= m_regions.size())
+                    continue;
+                const int current_region = int(range.region());
+                LayerRegion *lr = get_region(current_region);
+                for (uint32_t ei = *range.begin(); ei < *range.end(); ++ei)
+                {
+                    if (ei >= lr->m_fills.entities.size())
+                        continue;
+                    auto *eec = dynamic_cast<ExtrusionEntityCollection *>(lr->m_fills.entities[ei]);
+                    if (eec == nullptr)
+                        continue;
+                    ExtrusionEntitiesPtr rebuilt;
+                    rebuilt.reserve(eec->entities.size());
+                    bool changed = false;
+                    for (ExtrusionEntity *child : eec->entities)
+                    {
+                        if (auto *path = dynamic_cast<ExtrusionPath *>(child))
+                        {
+                            std::vector<ExtrusionPath> kept;
+                            if (!split_path(*path, current_region, int(slice_index), int(island_index), kept))
+                            {
+                                rebuilt.push_back(child);
+                                continue;
+                            }
+                            changed = true;
+                            const bool oriented = !path->can_reverse();
+                            delete child;
+                            append_kept(rebuilt, kept, oriented);
+                            continue;
+                        }
+                        if (auto *multi = dynamic_cast<ExtrusionMultiPath *>(child))
+                        {
+                            ExtrusionPaths produced;
+                            bool split = false;
+                            for (ExtrusionPath &path : multi->paths)
+                            {
+                                std::vector<ExtrusionPath> kept;
+                                if (!split_path(path, current_region, int(slice_index), int(island_index), kept))
+                                    produced.push_back(path);
+                                else
+                                {
+                                    split = true;
+                                    for (ExtrusionPath &piece : kept)
+                                        produced.push_back(std::move(piece));
+                                }
+                            }
+                            if (!split)
+                            {
+                                rebuilt.push_back(child);
+                                continue;
+                            }
+                            changed = true;
+                            delete child;
+                            for (ExtrusionPath &piece : produced)
+                                rebuilt.push_back(new ExtrusionPath(std::move(piece)));
+                            continue;
+                        }
+                        rebuilt.push_back(child);
+                    }
+                    if (changed)
+                        eec->entities.swap(rebuilt);
+                }
+            }
+        }
+    }
+    coex_anchor_stripes.clear();
 }
 
 void Layer::make_perimeters()
@@ -1760,20 +2000,23 @@ void Layer::make_perimeters()
                     continue;
                 if (filament == active)
                 {
-                    // The first tool is the reference and stays on the original wall.
-                    // The other tool is offset, and only on the layers it prints.
-                    if (active == stripe->pattern.front())
-                        continue;
+                    // Partner tools translate by half a line width. The first tool stays
+                    // on the original wall. Inner walls take the same shift so the shell stays nested.
                     const Vec2d shift_mm = coex_wall_shift_mm(active, stripe->pattern, stripe->coex_count,
                                                               stripe->coex_rotation_deg, nozzle_mm);
                     if (shift_mm.squaredNorm() < 1e-8)
                         continue;
-                    shifts.push_back(CoexShiftJob{&stripe->area, shift_mm, false});
+                    shifts.push_back(CoexShiftJob{&stripe->area, shift_mm, false, false});
+                    shifts.push_back(CoexShiftJob{&stripe->area, shift_mm, false, true});
                 }
                 else
+                {
                     // This layer's outer wall belongs to the other color. Drop it here so it
-                    // is printed once, by that color.
-                    shifts.push_back(CoexShiftJob{&stripe->area, Vec2d::Zero(), true});
+                    // is printed once, by that color. Inner walls in the same island go with
+                    // it so the outer bead has the same filament to bond to.
+                    shifts.push_back(CoexShiftJob{&stripe->area, Vec2d::Zero(), true, false});
+                    shifts.push_back(CoexShiftJob{&stripe->area, Vec2d::Zero(), true, true});
+                }
             }
             apply_coex_wall_shift_collection(region->m_perimeters, shifts, this->lslices);
         }

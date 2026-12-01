@@ -7,6 +7,7 @@ Import this pack into preFlight via **Configuration Wizard → Load local vendor
 - Printer model **X-MAX 4** (390×390×340 mm), nozzles 0.2 / 0.4 / 0.6 / 0.8
 - Klipper / Moonraker G-code flavor matching other QIDITechnology profiles
 - Bed mesh / start macros modeled on X-Plus 4 (`PRINT_START`)
+- Generic PLA filaments for each nozzle (plus QIDI PLA Rapido for 0.4)
 
 ## Import steps
 

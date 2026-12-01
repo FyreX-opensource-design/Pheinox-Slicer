@@ -14,6 +14,10 @@ add_cmake_project(Boost
     URL "https://github.com/boostorg/boost/releases/download/boost-1.90.0/boost-1.90.0-cmake.zip"
     URL_HASH SHA256=89dc8dbdd61b0212dfff5286a07227cc40d0243f344037739b7c7f7f4a6c3584
     LIST_SEPARATOR |
+    # CMake 4.5 rejects Boost.Locale's source_group(TREE) for locale.hpp.
+    PATCH_COMMAND ${CMAKE_COMMAND}
+        -DSOURCE_DIR=.
+        -P ${CMAKE_CURRENT_LIST_DIR}/fix_locale_source_group.cmake
     CMAKE_ARGS
         -DBOOST_EXCLUDE_LIBRARIES:STRING=contract|fiber|numpy|stacktrace|wave|test
         -DBOOST_LOCALE_ENABLE_ICU:BOOL=OFF # do not link to libicu, breaks compatibility between distros

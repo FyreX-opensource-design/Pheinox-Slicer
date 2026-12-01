@@ -112,6 +112,12 @@ if [[ -z "$JOBS" ]]; then
         JOBS=$(sysctl -n hw.ncpu)
     else
         JOBS=$(nproc)
+        # GCC 16 ICEs in ggc_collect when large C++ TUs compile in parallel.
+        gcc_major="$(${CXX:-g++} -dumpfullversion -dumpversion 2>/dev/null | cut -d. -f1)"
+        if [[ "$gcc_major" -ge 16 && "$JOBS" -gt 1 ]]; then
+            echo "** GCC $gcc_major: compiling serially to avoid compiler ICEs"
+            JOBS=1
+        fi
     fi
 fi
 

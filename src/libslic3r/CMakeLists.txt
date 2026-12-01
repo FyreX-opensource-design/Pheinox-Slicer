@@ -546,6 +546,13 @@ endif ()
 
 add_library(libslic3r STATIC ${SLIC3R_SOURCES})
 
+# GCC 16 ICE in IPA / ggc_collect / tsubst on large TUs at -O2 with PCH
+# (SeamChoice, GCodeProcessor, PrintBase, Layer, …). Last -O* on the
+# command line wins, so this overrides the project-wide -O2.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    target_compile_options(libslic3r PRIVATE -O1)
+endif ()
+
 
 if (WIN32)
     target_compile_definitions(libslic3r PUBLIC NOMINMAX)

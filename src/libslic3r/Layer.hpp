@@ -270,15 +270,25 @@ public:
         bool force{false};
     };
     std::vector<ColorMixWallZ> color_mix_wall_z;
-    // Outer-wall pieces copied for the other coextrusion tools. Infill is not touched.
-    // Captured before the home tool's outer wall is nudged, then emitted with the fills
-    // so each partner tool prints its own shifted outer bead.
+    // Painted coextrusion islands kept after color_mix_top_stripes is cleared, so
+    // inner walls and infill in those areas can be rehomed onto this layer's coex tool.
+    struct CoexAnchorStripe
+    {
+        ExPolygons area;
+        std::vector<int> tools;
+        uint8_t coex_count{0};
+        std::vector<int> schedule;
+        float rotation_deg{0.f};
+    };
+    std::vector<CoexAnchorStripe> coex_anchor_stripes;
+    // Outer-wall pieces copied for the other coextrusion tools, plus inner walls
+    // that need to print with this layer's coex tool so the outer bead has the
+    // same filament to bond to. Captured before the home tool's outer wall is
+    // nudged, then emitted with the fills.
     struct CoexPartnerWall
     {
         Polyline polyline;
-        float width{0.f};
-        float height{0.f};
-        double mm3_per_mm{0.};
+        ExtrusionAttributes attrs;
         int home_filament{-1};
         int slice_index{0};
         int island_index{0};
@@ -286,6 +296,7 @@ public:
         uint8_t coex_count{0};
         float rotation_deg{0.f};
         std::vector<int> schedule;
+        bool inner{false};
     };
     std::vector<CoexPartnerWall> coex_partner_walls;
     std::vector<size_t> lslice_indices_sorted_by_print_order;
@@ -858,6 +869,8 @@ protected:
     // Walk a 2- or 3-filament mix along the outer wall. The pattern steps with the layer.
     void dither_color_mix_outer_walls();
     void emit_coex_partner_walls();
+    // Move infill (and thin/gap fill) inside painted coex areas onto this layer's coex tool.
+    void rehome_coex_infill();
 
 private:
     // Real-time check of this layer's generated widths against the width warning maximum;

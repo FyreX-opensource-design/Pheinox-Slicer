@@ -3306,6 +3306,13 @@ void Layer::make_fills(FillAdaptive::Octree *adaptive_fill_octree, FillAdaptive:
                     {island.perimeters.region(),
                      {uint32_t(layerm.m_fills.entities.size() - 1), uint32_t(layerm.m_fills.entities.size())}});
             }
+        }
+
+    this->rehome_coex_infill();
+
+    for (LayerSlice &lslice : this->lslices_ex)
+        for (LayerIsland &island : lslice.islands)
+        {
             // Sort the fills by region ID.
             std::sort(island.fills.begin(), island.fills.end(), [](auto &l, auto &r)
                       { return l.region() < r.region() || (l.region() == r.region() && *l.begin() < *r.begin()); });

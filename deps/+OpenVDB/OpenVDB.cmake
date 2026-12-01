@@ -16,6 +16,13 @@ set(_openvdb_extra_cxx_flags "")
 if (APPLE)
     set(_openvdb_extra_cxx_flags "-DCMAKE_CXX_FLAGS=${DEP_WERRORS_SDK} -Wno-missing-template-arg-list-after-template-kw")
 endif()
+# OpenVDB's explicit template instantiations are extremely heavy. Compiling
+# several of them in parallel makes GCC 16 crash in ggc_collect (reported as
+# ICE segfaults). Serialize the OpenVDB compile on that compiler.
+if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 16)
+    set(DEP_OpenVDB_MAX_THREADS 1)
+    list(APPEND _openvdb_extra_cxx_flags "-DCMAKE_CXX_FLAGS_RELEASE:STRING=-O1 -DNDEBUG")
+endif()
 
 add_cmake_project(OpenVDB
     URL https://github.com/AcademySoftwareFoundation/openvdb/archive/refs/tags/v11.0.0.zip
