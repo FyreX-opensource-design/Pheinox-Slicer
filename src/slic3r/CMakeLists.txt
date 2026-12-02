@@ -126,6 +126,8 @@ set(SLIC3R_GUI_SOURCES
     GUI/preFlight.PreviewClipController.cpp
     GUI/ModernTabBar.hpp
     GUI/ModernTabBar.cpp
+    GUI/CADPanel.hpp
+    GUI/CADPanel.cpp
     GUI/PrinterWebViewPanel.hpp
     GUI/PrinterWebViewPanel.cpp
     GUI/PrinterConnectionChecker.hpp

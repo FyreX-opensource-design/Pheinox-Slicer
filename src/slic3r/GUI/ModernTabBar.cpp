@@ -1171,7 +1171,7 @@ void ModernTabBar::UpdateSliceButtonVisibility()
     if (!m_slice_button)
         return;
 
-    m_slice_button->Show();
+    m_slice_button->Show(m_selected_tab != TAB_CAD);
     m_slice_button->Refresh();
     Layout();
 }

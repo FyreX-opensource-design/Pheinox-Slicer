@@ -76,6 +76,7 @@
 #include "ModernTabBar.hpp"
 #include "Widgets/CustomMenu.hpp"
 #include "PrinterWebViewPanel.hpp"
+#include "CADPanel.hpp"
 #include "GUI_Factories.hpp"
 #include "GUI_ObjectList.hpp"
 #include "GalleryDialog.hpp"
@@ -498,6 +499,12 @@ void MainFrame::update_layout()
         m_tabpanel->Hide();
         m_tmp_top_bar->Hide();
         m_plater->Hide();
+        if (m_cad_panel)
+        {
+            if (m_cad_panel->GetParent() != this)
+                m_cad_panel->Reparent(this);
+            m_cad_panel->Hide();
+        }
         if (m_customMenuBar != nullptr)
             m_customMenuBar->Hide();
 
@@ -572,6 +579,13 @@ void MainFrame::update_layout()
         m_plater->Reparent(m_content_panel);
         content_sizer->Add(m_plater, 1, wxEXPAND);
 
+        if (m_cad_panel)
+        {
+            m_cad_panel->Reparent(m_content_panel);
+            content_sizer->Add(m_cad_panel, 1, wxEXPAND);
+            m_cad_panel->Hide();
+        }
+
         // Add all tab pages to content (initially hidden)
         for (size_t i = 0; i < m_tabpanel->GetPageCount(); ++i)
         {
@@ -604,6 +618,12 @@ void MainFrame::update_layout()
         m_main_sizer->Add(m_tmp_top_bar, 0, wxEXPAND | wxTOP, 1);
         m_main_sizer->Add(m_plater, 1, wxEXPAND | wxTOP, 1);
         m_plater->Layout();
+        if (m_cad_panel)
+        {
+            m_cad_panel->Reparent(this);
+            m_main_sizer->Add(m_cad_panel, 1, wxEXPAND | wxTOP, 1);
+            m_cad_panel->Hide();
+        }
         m_tmp_top_bar->ShowFull();
         m_plater->Show();
 
@@ -941,6 +961,12 @@ void MainFrame::init_tabpanel()
     m_plater->Hide();
 
     if (wxGetApp().is_editor())
+    {
+        m_cad_panel = new CADPanel(this);
+        m_cad_panel->Hide();
+    }
+
+    if (wxGetApp().is_editor())
         create_preset_tabs();
 
     if (m_modern_tabbar && wxGetApp().is_editor())
@@ -951,6 +977,7 @@ void MainFrame::init_tabpanel()
                                    {
                                        if (m_plater)
                                        {
+                                           hide_cad_content();
                                            bool was_hidden = !m_plater->IsShown();
                                            if (was_hidden)
                                            {
@@ -974,12 +1001,15 @@ void MainFrame::init_tabpanel()
                                        }
                                    });
 
+        m_modern_tabbar->AddButton(ModernTabBar::TAB_CAD, _L("CAD"), [this]() { show_cad_content(); });
+
         // Add Preview button
         m_modern_tabbar->AddButton(ModernTabBar::TAB_PREVIEW, _L("Preview"),
                                    [this]()
                                    {
                                        if (m_plater)
                                        {
+                                           hide_cad_content();
                                            bool was_hidden = !m_plater->IsShown();
                                            if (was_hidden)
                                            {
@@ -1003,6 +1033,7 @@ void MainFrame::init_tabpanel()
             [this](ModernTabBar::TabType type)
             {
                 // Hide plater
+                hide_cad_content();
                 m_plater->Hide();
 
                 Preset::Type preset_type;
@@ -1064,6 +1095,7 @@ void MainFrame::init_tabpanel()
                     // Ensure plater is visible (may be hidden when on settings tabs)
                     if (!m_plater->IsShown())
                     {
+                        hide_cad_content();
                         for (size_t i = 0; i < m_tabpanel->GetPageCount(); ++i)
                             m_tabpanel->GetPage(i)->Hide();
                         m_plater->Show();
@@ -1540,11 +1572,43 @@ void MainFrame::hide_printer_webview_content()
     m_printer_webview_panel->Hide();
 
     // Show plater by default (other tabs will be shown by their respective callbacks)
+    hide_cad_content();
     if (m_plater)
         m_plater->Show();
 
     if (m_content_panel)
         m_content_panel->Layout();
+}
+
+void MainFrame::show_cad_content()
+{
+    if (!m_cad_panel)
+        return;
+
+    if (m_content_panel)
+    {
+        wxWindowList &children = m_content_panel->GetChildren();
+        for (wxWindow *child : children)
+        {
+            if (child != m_cad_panel)
+                child->Hide();
+        }
+        m_cad_panel->Show();
+        m_content_panel->Layout();
+    }
+    else
+    {
+        if (m_plater)
+            m_plater->Hide();
+        m_cad_panel->Show();
+    }
+    Layout();
+}
+
+void MainFrame::hide_cad_content()
+{
+    if (m_cad_panel)
+        m_cad_panel->Hide();
 }
 
 void MainFrame::on_tab_change_rename_reload_item(int /*new_tab*/)

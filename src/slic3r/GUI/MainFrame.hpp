@@ -50,6 +50,7 @@ class ModernTabBar;
 class PreferencesDialog;
 class GalleryDialog;
 class PrinterWebViewPanel;
+class CADPanel;
 
 enum QuickSlice
 {
@@ -242,6 +243,8 @@ public:
     void reload_selected_webview();
     void show_printer_webview_content();
     void hide_printer_webview_content();
+    void show_cad_content();
+    void hide_cad_content();
 
     void refresh_account_menu(bool avatar = false);
 
@@ -250,6 +253,7 @@ public:
     ModernTabBar *m_modern_tabbar{nullptr};
 
     Plater *m_plater{nullptr};
+    CADPanel *m_cad_panel{nullptr};
     wxPanel *m_content_panel{nullptr};
     TopBar *m_tmp_top_bar{nullptr};
     TopBar *m_tabpanel{nullptr};

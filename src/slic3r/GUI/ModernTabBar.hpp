@@ -36,6 +36,7 @@ public:
         TAB_FILAMENTS,
         TAB_PRINTERS,
         TAB_PRINTER_WEBVIEW, // Dynamic printer interface tab
+        TAB_CAD,
         TAB_COUNT
     };
 
