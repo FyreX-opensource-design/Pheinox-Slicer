@@ -77,7 +77,37 @@ enum class CADPreview
 enum class CADWorkbench
 {
     Sketch,
-    Part
+    Part,
+    Sculpt
+};
+
+enum class CADSculptTool
+{
+    Pull,
+    Smooth,
+    Inflate,
+    Grab,
+    Flatten,
+    Carve
+};
+
+struct CADSculptSample
+{
+    Vec3d point{Vec3d::Zero()};
+    Vec3d normal{Vec3d::UnitZ()};
+    float pressure{1.f};
+};
+
+// One brush drag. Replay builds the solid up to this step, subdivides it, then
+// applies the strokes again, so an earlier sketch edit still feeds the sculpt.
+struct CADSculptStroke
+{
+    CADSculptTool tool{CADSculptTool::Pull};
+    double radius{4.};
+    double strength{0.5};
+    bool invert{false};
+    Vec3d grab_delta{Vec3d::Zero()};
+    std::vector<CADSculptSample> samples;
 };
 
 // A sketch is a tree node. Extrude and cut features point at one and read its
@@ -102,7 +132,8 @@ enum class CADFeatureKind
     Extrude,
     Cut,
     Fillet,
-    Chamfer
+    Chamfer,
+    Sculpt
 };
 
 struct CADProfileKey
@@ -124,6 +155,11 @@ struct CADFeature
     std::vector<CADProfileKey> profile_keys;
     // Fillet/chamfer target edges in world mm.
     std::vector<std::pair<Vec3d, Vec3d>> edges;
+    // Longest edge after the sculpt step subdivides the solid, in mm.
+    double sculpt_edge{0.};
+    std::vector<CADSculptStroke> strokes;
+    // Hidden sketches are not drawn. Other hidden steps stay in history and are left out of the solid.
+    bool hidden{false};
 };
 
 class CADCanvas : public wxPanel
@@ -256,9 +292,14 @@ private:
     void look_at_sketch();
     void sync_workplane();
     void reset_part();
+    void save_cad();
+    void open_cad();
     void update_preview();
     void refresh_history();
     void delete_feature();
+    void toggle_feature_hidden();
+    void sync_sketch_draw();
+    void sync_hide_button();
     void update_feature_depth();
     bool rebuild_part(wxString *error);
     bool replay(int tip, indexed_triangle_set &out, wxString &error);
@@ -279,20 +320,39 @@ private:
     void apply_workbench();
     void sketch_on_origin(int plane);
     void sync_origin_planes();
+    void set_sculpt_tool(CADSculptTool tool);
+    void sync_sculpt_brush();
+    void arm_bed_plane();
+    void start_sketch();
+    void finish_sketch();
+    void start_sculpt();
+    void finish_sculpt();
+    bool prepare_sculpt();
+    void commit_sculpt(const CADSculptStroke &stroke);
+    void undo_sculpt_stroke();
 
     CADCanvas *m_canvas{nullptr};
     CADSolidView *m_view{nullptr};
     ScrollablePanel *m_left_scroll{nullptr};
     ScrollablePanel *m_right_scroll{nullptr};
-    CADWorkbench m_workbench{CADWorkbench::Sketch};
+    CADWorkbench m_workbench{CADWorkbench::Part};
+    bool m_sketch_live{false};
+    bool m_sculpt_live{false};
+    bool m_plane_armed{false};
     wxToggleButton *m_wb_sketch{nullptr};
     wxToggleButton *m_wb_part{nullptr};
+    wxToggleButton *m_wb_sculpt{nullptr};
     wxToggleButton *m_plane_xy{nullptr};
     wxToggleButton *m_plane_xz{nullptr};
     wxToggleButton *m_plane_yz{nullptr};
     wxToggleButton *m_plane_work{nullptr};
     std::vector<wxWindow *> m_ui_sketch;
     std::vector<wxWindow *> m_ui_part;
+    std::vector<wxWindow *> m_ui_sculpt;
+    CADSculptTool m_sculpt_tool{CADSculptTool::Pull};
+    std::vector<std::pair<CADSculptTool, wxToggleButton *>> m_sculpt_btns;
+    wxSpinCtrlDouble *m_sculpt_radius{nullptr};
+    wxSpinCtrlDouble *m_sculpt_strength{nullptr};
     std::vector<std::pair<CADTool, wxToggleButton *>> m_tools;
     wxSpinCtrlDouble *m_from_z{nullptr};
     wxStaticText *m_from_lbl{nullptr};
@@ -300,6 +360,7 @@ private:
     wxStaticText *m_status{nullptr};
     wxButton *m_extrude{nullptr};
     wxListBox *m_history{nullptr};
+    wxButton *m_hide_feat{nullptr};
     std::vector<CADSketch> m_sketches;
     std::vector<CADFeature> m_features;
     int m_active_sketch{0};
@@ -320,6 +381,8 @@ private:
     ObjectID m_part_id;
     bool m_has_part{false};
     Vec3d m_anchor{Vec3d::Zero()};
+    // Last .pcad path. 3MF stays the slicer project; this file is the sketch and feature tree.
+    wxString m_cad_path;
 };
 
 } // namespace GUI
