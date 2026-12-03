@@ -34,6 +34,23 @@ struct OCCTResult
 using LoadStepFn = bool (*)(const char *path, OCCTResult *occt_result,
                             std::optional<std::pair<double, double>> deflections);
 
+struct OCCTBlendFace
+{
+    std::array<double, 3> origin{};
+    std::array<double, 3> normal{};
+    std::vector<std::array<double, 3>> outline;
+    bool selected{false};
+};
+
+struct OCCTBlendRequest
+{
+    std::vector<OCCTBlendFace> faces;
+    double radius{1.};
+    bool chamfer{false};
+};
+
+using BlendFn = bool (*)(const OCCTBlendRequest *req, OCCTResult *occt_result);
+
 }; // namespace Slic3r
 
 #endif // occtwrapper_OCCTWrapper_hpp_

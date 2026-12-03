@@ -11,16 +11,20 @@
 #include "MainFrame.hpp"
 #include "ModernTabBar.hpp"
 #include "Plater.hpp"
+#include "Widgets/ScrollablePanel.hpp"
 #include "Widgets/UIColors.hpp"
+#include "libslic3r/CADKernel.hpp"
 #include "libslic3r/ClipperUtils.hpp"
 #include "libslic3r/MeshBoolean.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/SlicesToTriangleMesh.hpp"
+#include "libslic3r/Tesselate.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 
 #include <wx/button.h>
 #include <wx/choice.h>
+#include <wx/dc.h>
 #include <wx/dcbuffer.h>
 #include <wx/image.h>
 #include <wx/listbox.h>
@@ -83,6 +87,108 @@ wxColour region_hover()
     return IsDarkMode() ? wxColour(120, 190, 255, 90) : wxColour(90, 170, 230, 80);
 }
 
+bool circle_through(const Vec2d &a, const Vec2d &b, const Vec2d &c, Vec2d &center, double &radius)
+{
+    const Vec2d ab = b - a;
+    const Vec2d ac = c - a;
+    const double d = 2.0 * (ab.x() * ac.y() - ab.y() * ac.x());
+    if (std::abs(d) < 1e-12)
+        return false;
+    const double ab2 = ab.squaredNorm();
+    const double ac2 = ac.squaredNorm();
+    center = {a.x() + (ac.y() * ab2 - ab.y() * ac2) / d, a.y() + (ab.x() * ac2 - ac.x() * ab2) / d};
+    radius = (center - a).norm();
+    return radius > 1e-9;
+}
+
+std::vector<Vec2d> sample_arc(const Vec2d &start, const Vec2d &through, const Vec2d &end, int n = 48)
+{
+    Vec2d origin;
+    double radius = 0.;
+    if (!circle_through(start, through, end, origin, radius))
+        return {start, through, end};
+    auto ang = [&](const Vec2d &p) { return std::atan2(p.y() - origin.y(), p.x() - origin.x()); };
+    auto wrap = [](double x)
+    {
+        while (x <= -M_PI)
+            x += 2.0 * M_PI;
+        while (x > M_PI)
+            x -= 2.0 * M_PI;
+        return x;
+    };
+    const double a0 = ang(start);
+    const double a1 = ang(through);
+    const double a2 = ang(end);
+    double ccw_span = wrap(a2 - a0);
+    if (ccw_span < 0.)
+        ccw_span += 2.0 * M_PI;
+    double ccw_mid = wrap(a1 - a0);
+    if (ccw_mid < 0.)
+        ccw_mid += 2.0 * M_PI;
+    const bool use_ccw = ccw_mid <= ccw_span + 1e-9;
+    const double span = use_ccw ? ccw_span : ccw_span - 2.0 * M_PI;
+    std::vector<Vec2d> out;
+    out.reserve(size_t(n + 1));
+    for (int i = 0; i <= n; ++i)
+    {
+        const double t = a0 + span * double(i) / double(n);
+        out.push_back({origin.x() + radius * std::cos(t), origin.y() + radius * std::sin(t)});
+    }
+    if (!out.empty())
+    {
+        out.front() = start;
+        out.back() = end;
+    }
+    return out;
+}
+
+Vec2d bezier_point(const Vec2d &p0, const Vec2d &c1, const Vec2d &c2, const Vec2d &p3, double t)
+{
+    const double u = 1.0 - t;
+    return u * u * u * p0 + 3.0 * u * u * t * c1 + 3.0 * u * t * t * c2 + t * t * t * p3;
+}
+
+std::vector<Vec2d> sample_bezier(const Vec2d &p0, const Vec2d &c1, const Vec2d &c2, const Vec2d &p3, int n = 32)
+{
+    std::vector<Vec2d> out;
+    out.reserve(size_t(n + 1));
+    for (int i = 0; i <= n; ++i)
+        out.push_back(bezier_point(p0, c1, c2, p3, double(i) / double(n)));
+    return out;
+}
+
+std::vector<Vec2d> sample_entity(const CADEntity &e)
+{
+    if (e.type == CADTool::Arc && e.pts.size() >= 3)
+        return sample_arc(e.pts[0], e.pts[1], e.pts[2]);
+    if (e.type == CADTool::Bezier && e.pts.size() >= 4)
+        return sample_bezier(e.pts[0], e.pts[1], e.pts[2], e.pts[3]);
+    if (e.type == CADTool::Circle && e.pts.size() >= 2)
+    {
+        const double r = (e.pts[1] - e.pts[0]).norm();
+        std::vector<Vec2d> out;
+        out.reserve(65);
+        for (int k = 0; k <= 64; ++k)
+        {
+            const double a = 2.0 * M_PI * k / 64.0;
+            out.push_back(e.pts[0] + Vec2d(r * std::cos(a), r * std::sin(a)));
+        }
+        return out;
+    }
+    return e.pts;
+}
+
+Vec2d region_centroid_mm(const ExPolygon &ep)
+{
+    const Point c = ep.contour.centroid();
+    return {unscale<double>(c.x()), unscale<double>(c.y())};
+}
+
+double region_area_mm2(const ExPolygon &ep)
+{
+    return std::abs(unscale<double>(unscale<double>(ep.area())));
+}
+
 // Separate line segments that meet at their ends still enclose a face. Walk each
 // directed edge, always leaving by the next edge counterclockwise, and keep the
 // counterclockwise faces. The clockwise walk is the outside of the sketch.
@@ -116,13 +222,17 @@ Polygons polygons_from_lines(const std::vector<CADEntity> &entities)
     };
     for (const CADEntity &e : entities)
     {
-        const bool open_chain = !e.construction && (e.type == CADTool::Line || e.type == CADTool::Polyline) && !e.closed;
-        if (!open_chain)
+        if (e.construction)
             continue;
-        for (size_t i = 1; i < e.pts.size(); ++i)
-            add_seg(e.pts[i - 1], e.pts[i]);
-        if (e.pts.size() >= 3 && (e.pts.front() - e.pts.back()).norm() < weld)
-            add_seg(e.pts.back(), e.pts.front());
+        const bool open_chain = (e.type == CADTool::Line || e.type == CADTool::Polyline) && !e.closed;
+        const bool curve = e.type == CADTool::Arc || e.type == CADTool::Bezier;
+        if (!open_chain && !curve)
+            continue;
+        const std::vector<Vec2d> pts = curve ? sample_entity(e) : e.pts;
+        for (size_t i = 1; i < pts.size(); ++i)
+            add_seg(pts[i - 1], pts[i]);
+        if (pts.size() >= 3 && (pts.front() - pts.back()).norm() < weld)
+            add_seg(pts.back(), pts.front());
     }
 
     struct Link
@@ -242,6 +352,26 @@ indexed_triangle_set extrude_profile(const ExPolygons &profile, const Vec3d &ori
         v.y() = float(p.y());
         v.z() = float(p.z());
     }
+    // A left-handed mapping (cut along -normal) turns the prism inside-out.
+    // CGAL then subtracts the complement and keeps the tool instead of a hole.
+    double signed_vol = 0.;
+    for (const stl_triangle_vertex_indices &tri : local.indices)
+    {
+        if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0)
+            continue;
+        if (size_t(tri[0]) >= local.vertices.size() || size_t(tri[1]) >= local.vertices.size() ||
+            size_t(tri[2]) >= local.vertices.size())
+            continue;
+        const Vec3d a = local.vertices[size_t(tri[0])].cast<double>();
+        const Vec3d b = local.vertices[size_t(tri[1])].cast<double>();
+        const Vec3d c = local.vertices[size_t(tri[2])].cast<double>();
+        signed_vol += a.dot((b - a).cross(c - a));
+    }
+    if (signed_vol < 0.)
+    {
+        for (stl_triangle_vertex_indices &tri : local.indices)
+            std::swap(tri[1], tri[2]);
+    }
     return local;
 }
 
@@ -304,6 +434,302 @@ bool boolean_apply(TriangleMesh &body, TriangleMesh &tool, bool cut, wxString &e
     }
 }
 
+bool ray_hits_tri(const Vec3d &orig, const Vec3d &dir, const Vec3d &v0, const Vec3d &v1, const Vec3d &v2, double &t)
+{
+    const Vec3d e1 = v1 - v0;
+    const Vec3d e2 = v2 - v0;
+    const Vec3d pvec = dir.cross(e2);
+    const double det = e1.dot(pvec);
+    if (std::abs(det) < 1e-12)
+        return false;
+    const double inv = 1.0 / det;
+    const Vec3d tvec = orig - v0;
+    const double u = tvec.dot(pvec) * inv;
+    if (u < 0. || u > 1.)
+        return false;
+    const Vec3d qvec = tvec.cross(e1);
+    const double v = dir.dot(qvec) * inv;
+    if (v < 0. || u + v > 1.)
+        return false;
+    t = e2.dot(qvec) * inv;
+    return t > 1e-8;
+}
+
+bool point_in_its(const indexed_triangle_set &mesh, const Vec3d &p)
+{
+    const Vec3d dirs[3] = {Vec3d(1.0, 0.0137, 0.0071), Vec3d(0.0071, 1.0, 0.0137), Vec3d(0.0137, 0.0071, 1.0)};
+    int votes = 0;
+    for (const Vec3d &dir : dirs)
+    {
+        int hits = 0;
+        for (const stl_triangle_vertex_indices &tri : mesh.indices)
+        {
+            if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0)
+                continue;
+            if (size_t(tri[0]) >= mesh.vertices.size() || size_t(tri[1]) >= mesh.vertices.size() ||
+                size_t(tri[2]) >= mesh.vertices.size())
+                continue;
+            double t = 0.;
+            if (ray_hits_tri(p, dir, mesh.vertices[size_t(tri[0])].cast<double>(),
+                             mesh.vertices[size_t(tri[1])].cast<double>(),
+                             mesh.vertices[size_t(tri[2])].cast<double>(), t))
+                ++hits;
+        }
+        if (hits % 2)
+            ++votes;
+    }
+    return votes >= 2;
+}
+
+void flip_its(indexed_triangle_set &mesh)
+{
+    for (stl_triangle_vertex_indices &tri : mesh.indices)
+        std::swap(tri[1], tri[2]);
+}
+
+void ensure_positive_volume(indexed_triangle_set &mesh)
+{
+    if (mesh.empty())
+        return;
+    double signed_vol = 0.;
+    for (const stl_triangle_vertex_indices &tri : mesh.indices)
+    {
+        if (tri[0] < 0 || tri[1] < 0 || tri[2] < 0)
+            continue;
+        if (size_t(tri[0]) >= mesh.vertices.size() || size_t(tri[1]) >= mesh.vertices.size() ||
+            size_t(tri[2]) >= mesh.vertices.size())
+            continue;
+        const Vec3d a = mesh.vertices[size_t(tri[0])].cast<double>();
+        const Vec3d b = mesh.vertices[size_t(tri[1])].cast<double>();
+        const Vec3d c = mesh.vertices[size_t(tri[2])].cast<double>();
+        signed_vol += a.dot((b - a).cross(c - a));
+    }
+    if (signed_vol < 0.)
+        flip_its(mesh);
+}
+
+indexed_triangle_set loft_loop(std::vector<Vec3d> ring0, const Vec3d &delta)
+{
+    const int n = int(ring0.size());
+    indexed_triangle_set mesh;
+    if (n < 3)
+        return mesh;
+    Vec3d area = Vec3d::Zero();
+    for (int i = 0; i < n; ++i)
+        area += (ring0[size_t(i)] - ring0[0]).cross(ring0[size_t((i + 1) % n)] - ring0[0]);
+    if (area.dot(delta) > 0.)
+        std::reverse(ring0.begin(), ring0.end());
+    mesh.vertices.reserve(size_t(2 * n));
+    for (const Vec3d &p : ring0)
+        mesh.vertices.push_back(p.cast<float>());
+    for (const Vec3d &p : ring0)
+        mesh.vertices.push_back((p + delta).cast<float>());
+    auto tri = [&](int a, int b, int c)
+    {
+        stl_triangle_vertex_indices t;
+        t[0] = a;
+        t[1] = b;
+        t[2] = c;
+        mesh.indices.push_back(t);
+    };
+    for (int i = 1; i + 1 < n; ++i)
+        tri(0, i + 1, i);
+    for (int i = 1; i + 1 < n; ++i)
+        tri(n, n + i, n + i + 1);
+    for (int i = 0; i < n; ++i)
+    {
+        const int j = (i + 1) % n;
+        tri(i, j, n + j);
+        tri(i, n + j, n + i);
+    }
+    ensure_positive_volume(mesh);
+    return mesh;
+}
+
+bool orient_blend(const Vec3d &A, const Vec3d &B, const Vec3d &n1, const Vec3d &n2, const indexed_triangle_set &body,
+                  Vec3d &dir, Vec3d &nn1, Vec3d &nn2, Vec3d &bis, double &len, double &denom, wxString &error)
+{
+    const Vec3d t = B - A;
+    len = t.norm();
+    if (len < 1e-4)
+    {
+        error = _L("That edge is too short.");
+        return false;
+    }
+    dir = t / len;
+    nn1 = n1.normalized();
+    nn2 = n2.normalized();
+    const Vec3d mid = (A + B) * 0.5;
+    bis = nn1 + nn2;
+    if (bis.squaredNorm() < 1e-8)
+    {
+        error = _L("Those faces meet at a fold that cannot be filleted.");
+        return false;
+    }
+    bis.normalize();
+    bool inside_out = false;
+    bool inside_in = false;
+    for (double d : {0.15, 0.08, 0.35})
+    {
+        inside_out = point_in_its(body, mid + bis * d);
+        inside_in = point_in_its(body, mid - bis * d);
+        if (inside_in != inside_out)
+            break;
+    }
+    if (inside_out && !inside_in)
+    {
+        nn1 = -nn1;
+        nn2 = -nn2;
+        bis = -bis;
+    }
+    else if (inside_out == inside_in)
+    {
+        error = inside_in ? _L("Could not tell which side of that edge is solid.") :
+                            _L("That edge looks concave. Fillet and chamfer only work on outer edges for now.");
+        return false;
+    }
+    const double n12 = nn1.dot(nn2);
+    if (n12 > 0.98)
+    {
+        error = _L("Those faces are too close to coplanar to fillet.");
+        return false;
+    }
+    denom = 1.0 + n12;
+    if (std::abs(denom) < 1e-4)
+    {
+        error = _L("Those faces meet at a fold that cannot be filleted.");
+        return false;
+    }
+    return true;
+}
+
+double mesh_extent(const indexed_triangle_set &mesh)
+{
+    if (mesh.vertices.empty())
+        return 1.;
+    Vec3d mn = mesh.vertices.front().cast<double>();
+    Vec3d mx = mn;
+    for (const stl_vertex &v : mesh.vertices)
+    {
+        const Vec3d p = v.cast<double>();
+        mn = mn.cwiseMin(p);
+        mx = mx.cwiseMax(p);
+    }
+    return std::max(1.0, (mx - mn).norm());
+}
+
+double max_blend_radius(const Vec3d &A, const Vec3d &B, const Vec3d &n1, const Vec3d &n2,
+                        const indexed_triangle_set &body, wxString &error)
+{
+    Vec3d dir, nn1, nn2, bis;
+    double len = 0.;
+    double denom = 1.;
+    if (!orient_blend(A, B, n1, n2, body, dir, nn1, nn2, bis, len, denom, error))
+        return 0.;
+    auto fits = [&](double r)
+    {
+        if (r <= 0.05)
+            return true;
+        const Vec3d C = A - (r / denom) * (nn1 + nn2);
+        return point_in_its(body, C);
+    };
+    double hi = 0.45 * mesh_extent(body);
+    if (!fits(0.06))
+        return 0.;
+    if (fits(hi))
+        return hi * 0.92;
+    double lo = 0.06;
+    for (int i = 0; i < 18; ++i)
+    {
+        const double mid = 0.5 * (lo + hi);
+        if (fits(mid))
+            lo = mid;
+        else
+            hi = mid;
+    }
+    return lo * 0.92;
+}
+
+bool edge_blend_tool(const Vec3d &A, const Vec3d &B, const Vec3d &n1, const Vec3d &n2, double radius, bool chamfer,
+                     const indexed_triangle_set &body, indexed_triangle_set &tool, Vec3d &keep_point, wxString &error)
+{
+    Vec3d dir, nn1, nn2, bis;
+    double len = 0.;
+    double denom = 1.;
+    if (!orient_blend(A, B, n1, n2, body, dir, nn1, nn2, bis, len, denom, error))
+        return false;
+    const double cap = max_blend_radius(A, B, n1, n2, body, error);
+    if (cap < 0.06)
+    {
+        if (error.empty())
+            error = _L("There is no room to fillet that edge. Use a smaller Depth.");
+        return false;
+    }
+    radius = std::min(radius, cap);
+    const Vec3d C = A - (radius / denom) * (nn1 + nn2);
+    keep_point = C;
+    if (!point_in_its(body, C))
+    {
+        error = _L("Depth is too large for this part. Use a smaller radius.");
+        return false;
+    }
+    const Vec3d T1 = C + nn1 * radius;
+    const Vec3d T2 = C + nn2 * radius;
+    constexpr double pad = 0.2;
+    const Vec3d A_out = A + bis * pad;
+    std::vector<Vec3d> ring;
+    ring.push_back(A_out);
+    if (chamfer)
+    {
+        ring.push_back(T1 + nn1 * pad);
+        ring.push_back(T2 + nn2 * pad);
+    }
+    else
+    {
+        const Vec3d v1 = T1 - C;
+        const Vec3d v2 = T2 - C;
+        const Vec3d vA = A - C;
+        const Vec3d x = v1.normalized();
+        Vec3d y = dir.cross(x);
+        if (y.squaredNorm() < 1e-12)
+            y = nn2.cross(x);
+        y.normalize();
+        auto ang_of = [&](const Vec3d &v)
+        { return std::atan2(v.dot(y), v.dot(x)); };
+        double a12 = ang_of(v2);
+        const double aA = ang_of(vA);
+        auto same_side = [](double a, double b)
+        { return a * b > -1e-9 && std::abs(a) <= std::abs(b) + 1e-6; };
+        if (!same_side(aA, a12))
+            a12 += (a12 >= 0. ? -2.0 : 2.0) * M_PI;
+        constexpr int segs = 28;
+        for (int i = 0; i <= segs; ++i)
+        {
+            const double a = a12 * double(i) / double(segs);
+            ring.push_back(C + radius * (std::cos(a) * x + std::sin(a) * y));
+        }
+    }
+    tool = loft_loop(std::move(ring), (B - A) + dir * (2.0 * pad));
+    // Shift the loft so it starts before A, not at A_out only in the cross-section.
+    // loft_loop extrudes ring at A along (B-A)+2pad, so move the whole tool back by pad along dir.
+    if (!tool.empty())
+    {
+        const Vec3d back = -dir * pad;
+        for (stl_vertex &v : tool.vertices)
+        {
+            v.x() += float(back.x());
+            v.y() += float(back.y());
+            v.z() += float(back.z());
+        }
+    }
+    if (tool.empty())
+    {
+        error = _L("Could not build the fillet tool.");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // Orbit view of the solid. Left click selects a planar face. Right-drag orbits.
@@ -324,18 +750,34 @@ public:
     const std::set<int> &picked_faces() const { return m_picked; }
     void clear_picks()
     {
-        if (m_picked.empty() && m_selected < 0)
+        if (m_picked.empty() && m_selected < 0 && m_picked_edges.empty())
             return;
         m_picked.clear();
+        m_picked_edges.clear();
         m_selected = -1;
         m_hover = -1;
+        m_hover_edge = -1;
         Refresh();
         if (selection_changed)
             selection_changed();
     }
     void set_preview(indexed_triangle_set add, indexed_triangle_set cut);
     bool face_frame(int face, Vec3d &origin, Vec3d &axis_x, Vec3d &axis_y, Vec3d &normal, ExPolygons &outline) const;
+    int face_count() const { return int(m_faces.size()); }
+    std::vector<std::pair<Vec3d, Vec3d>> picked_edges() const;
+    const std::set<int> &picked_edge_ids() const { return m_picked_edges; }
+    bool edge_info(int id, Vec3d &a, Vec3d &b, Vec3d &n1, Vec3d &n2) const;
+    int find_edge(const Vec3d &a, const Vec3d &b) const;
+    void set_edge_select(bool on) { m_edge_select = on; }
+    void set_sketch(CADCanvas *sketch) { m_sketch = sketch; }
+    void set_workplane(const Vec3d &origin, const Vec3d &axis_x, const Vec3d &axis_y, const Vec3d &normal);
+    void look_at_workplane();
+    bool hit_workplane(int sx, int sy, Vec2d &uv) const;
+    void set_origin_planes(bool xy, bool xz, bool yz);
+    void set_show_workplane(bool on);
+    int pick_origin_plane(int sx, int sy, double *depth = nullptr) const;
     std::function<void()> selection_changed;
+    std::function<void(int)> origin_plane_picked;
 
 private:
     struct Face
@@ -353,7 +795,8 @@ private:
     void measure();
     void update_camera(int width, int height);
     bool project(const Vec3d &p, double &sx, double &sy, double &depth) const;
-    int pick_face(int sx, int sy);
+    int pick_face(int sx, int sy, double *depth = nullptr);
+    int pick_edge(int sx, int sy, double *depth = nullptr);
     void on_paint(wxPaintEvent &);
     void on_left_down(wxMouseEvent &e);
     void on_left_up(wxMouseEvent &e);
@@ -363,15 +806,33 @@ private:
     void on_middle_up(wxMouseEvent &);
     void on_motion(wxMouseEvent &e);
     void on_wheel(wxMouseEvent &e);
+    void on_key(wxKeyEvent &e);
+    Vec3d to_world(const Vec2d &uv) const;
+    Vec3d origin_to_world(int plane, const Vec2d &uv) const;
+    void draw_sketch(wxDC &dc, int width, int height);
+    void draw_origin_planes(wxDC &dc, int width, int height);
+    void screen_ray(int sx, int sy, Vec3d &origin, Vec3d &dir) const;
+    double plane_span() const;
 
     indexed_triangle_set m_mesh;
     indexed_triangle_set m_preview_add;
     indexed_triangle_set m_preview_cut;
     std::vector<Face> m_faces;
+    struct SolidEdge
+    {
+        Vec3d a{Vec3d::Zero()};
+        Vec3d b{Vec3d::Zero()};
+        int face0{-1};
+        int face1{-1};
+    };
+    std::vector<SolidEdge> m_edges;
     std::vector<int> m_tri_face;
     int m_selected{-1};
     std::set<int> m_picked;
+    std::set<int> m_picked_edges;
     int m_hover{-1};
+    int m_hover_edge{-1};
+    bool m_edge_select{false};
 
     double m_yaw{0.7};
     double m_view_zoom{1.};
@@ -396,6 +857,17 @@ private:
     bool m_fast{false};
     wxPoint m_press{0, 0};
     wxPoint m_last{0, 0};
+
+    CADCanvas *m_sketch{nullptr};
+    Vec3d m_plane_origin{Vec3d::Zero()};
+    Vec3d m_plane_x{Vec3d::UnitX()};
+    Vec3d m_plane_y{Vec3d::UnitY()};
+    Vec3d m_plane_n{Vec3d::UnitZ()};
+    bool m_sketch_click{false};
+    bool m_show_xy{true};
+    bool m_show_xz{true};
+    bool m_show_yz{true};
+    bool m_show_workplane{true};
 };
 
 CADSolidView::CADSolidView(wxWindow *parent) : wxPanel(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxWANTS_CHARS | wxBORDER_SIMPLE)
@@ -412,6 +884,7 @@ CADSolidView::CADSolidView(wxWindow *parent) : wxPanel(parent, wxID_ANY, wxDefau
     Bind(wxEVT_MIDDLE_UP, &CADSolidView::on_middle_up, this);
     Bind(wxEVT_MOTION, &CADSolidView::on_motion, this);
     Bind(wxEVT_MOUSEWHEEL, &CADSolidView::on_wheel, this);
+    Bind(wxEVT_CHAR_HOOK, &CADSolidView::on_key, this);
     Bind(wxEVT_SIZE, [this](wxSizeEvent &e)
          {
              Refresh();
@@ -424,11 +897,14 @@ void CADSolidView::clear()
     m_mesh.clear();
     m_faces.clear();
     m_tri_face.clear();
+    m_edges.clear();
     m_preview_add.clear();
     m_preview_cut.clear();
     m_picked.clear();
+    m_picked_edges.clear();
     m_selected = -1;
     m_hover = -1;
+    m_hover_edge = -1;
     m_radius = 20.;
     m_fit_radius = 0.;
     Refresh();
@@ -489,8 +965,10 @@ void CADSolidView::set_mesh(const indexed_triangle_set &mesh)
         m_mesh.indices.push_back(face);
     }
     m_picked.clear();
+    m_picked_edges.clear();
     m_selected = -1;
     m_hover = -1;
+    m_hover_edge = -1;
     const Vec3d keep_target = m_target;
     measure();
     rebuild();
@@ -706,6 +1184,40 @@ void CADSolidView::rebuild()
         if (!ex.empty())
             face.outline = union_ex(ex);
     }
+
+    m_edges.clear();
+    m_picked_edges.clear();
+    m_hover_edge = -1;
+    std::map<std::pair<std::tuple<int, int, int>, std::tuple<int, int, int>>, int> weld;
+    auto quant = [](const Vec3d &p)
+    {
+        return std::make_tuple(int(std::llround(p.x() * 50.0)), int(std::llround(p.y() * 50.0)),
+                               int(std::llround(p.z() * 50.0)));
+    };
+    for (int fi = 0; fi < int(m_faces.size()); ++fi)
+    {
+        for (const auto &e : m_faces[size_t(fi)].edges)
+        {
+            auto ka = quant(e.first);
+            auto kb = quant(e.second);
+            if (ka > kb)
+                std::swap(ka, kb);
+            const auto key = std::make_pair(ka, kb);
+            const auto it = weld.find(key);
+            if (it == weld.end())
+            {
+                weld.emplace(key, int(m_edges.size()));
+                SolidEdge se;
+                se.a = e.first;
+                se.b = e.second;
+                se.face0 = fi;
+                se.face1 = -1;
+                m_edges.push_back(se);
+            }
+            else if (m_edges[size_t(it->second)].face0 != fi && m_edges[size_t(it->second)].face1 < 0)
+                m_edges[size_t(it->second)].face1 = fi;
+        }
+    }
 }
 
 bool CADSolidView::face_frame(int face, Vec3d &origin, Vec3d &axis_x, Vec3d &axis_y, Vec3d &normal, ExPolygons &outline) const
@@ -721,11 +1233,220 @@ bool CADSolidView::face_frame(int face, Vec3d &origin, Vec3d &axis_x, Vec3d &axi
     return true;
 }
 
+std::vector<std::pair<Vec3d, Vec3d>> CADSolidView::picked_edges() const
+{
+    std::vector<std::pair<Vec3d, Vec3d>> out;
+    for (int id : m_picked_edges)
+    {
+        if (id < 0 || size_t(id) >= m_edges.size())
+            continue;
+        out.emplace_back(m_edges[size_t(id)].a, m_edges[size_t(id)].b);
+    }
+    return out;
+}
+
+bool CADSolidView::edge_info(int id, Vec3d &a, Vec3d &b, Vec3d &n1, Vec3d &n2) const
+{
+    if (id < 0 || size_t(id) >= m_edges.size())
+        return false;
+    const SolidEdge &e = m_edges[size_t(id)];
+    if (e.face0 < 0 || e.face1 < 0 || size_t(e.face0) >= m_faces.size() || size_t(e.face1) >= m_faces.size())
+        return false;
+    a = e.a;
+    b = e.b;
+    n1 = m_faces[size_t(e.face0)].normal;
+    n2 = m_faces[size_t(e.face1)].normal;
+    return true;
+}
+
+int CADSolidView::find_edge(const Vec3d &a, const Vec3d &b) const
+{
+    int best = -1;
+    double best_d = 0.6;
+    for (size_t i = 0; i < m_edges.size(); ++i)
+    {
+        const SolidEdge &e = m_edges[i];
+        const double d0 = (e.a - a).norm() + (e.b - b).norm();
+        const double d1 = (e.a - b).norm() + (e.b - a).norm();
+        const double d = std::min(d0, d1);
+        if (d < best_d)
+        {
+            best_d = d;
+            best = int(i);
+        }
+    }
+    return best;
+}
+
+int CADSolidView::pick_edge(int sx, int sy, double *depth)
+{
+    const wxSize sz = GetClientSize();
+    update_camera(sz.x, sz.y);
+    if (m_pixels_per_mm <= 0. || m_edges.empty())
+        return -1;
+    const double lim = 10.0;
+    double best = lim;
+    double best_z = 1e30;
+    int best_i = -1;
+    const double px = double(sx);
+    const double py = double(sy);
+    double face_z = 1e30;
+    const int front = pick_face(sx, sy, &face_z);
+    const double slop = std::max(2.5, 12.0 / std::max(m_pixels_per_mm, 1.0));
+    for (int i = 0; i < int(m_edges.size()); ++i)
+    {
+        double ax, ay, az, bx, by, bz;
+        if (m_edges[size_t(i)].face0 < 0 || m_edges[size_t(i)].face1 < 0)
+            continue;
+        if (!project(m_edges[size_t(i)].a, ax, ay, az) || !project(m_edges[size_t(i)].b, bx, by, bz))
+            continue;
+        const double vx = bx - ax;
+        const double vy = by - ay;
+        const double len2 = vx * vx + vy * vy;
+        double t = 0.;
+        if (len2 > 1e-8)
+            t = std::clamp(((px - ax) * vx + (py - ay) * vy) / len2, 0., 1.);
+        const double dx = ax + t * vx - px;
+        const double dy = ay + t * vy - py;
+        const double d = std::sqrt(dx * dx + dy * dy);
+        const double z = az + t * (bz - az);
+        if (front >= 0 && z > face_z + slop)
+            continue;
+        if (d < best - 0.5 || (std::abs(d - best) <= 0.5 && z < best_z))
+        {
+            best = d;
+            best_z = z;
+            best_i = i;
+        }
+    }
+    if (best_i < 0 || best > lim)
+        return -1;
+    if (depth)
+        *depth = best_z;
+    return best_i;
+}
+
 void CADSolidView::set_preview(indexed_triangle_set add, indexed_triangle_set cut)
 {
     m_preview_add = std::move(add);
     m_preview_cut = std::move(cut);
     Refresh();
+}
+
+void CADSolidView::set_workplane(const Vec3d &origin, const Vec3d &axis_x, const Vec3d &axis_y, const Vec3d &normal)
+{
+    m_plane_origin = origin;
+    m_plane_x = axis_x.normalized();
+    m_plane_y = axis_y.normalized();
+    m_plane_n = normal.normalized();
+    Refresh();
+}
+
+void CADSolidView::look_at_workplane()
+{
+    m_target = m_plane_origin;
+    const Vec3d n = m_plane_n.squaredNorm() > 1e-12 ? m_plane_n.normalized() : Vec3d::UnitZ();
+    m_pitch = std::clamp(std::asin(std::clamp(n.z(), -1.0, 1.0)), -1.54, 1.54);
+    if (std::abs(n.x()) < 1e-9 && std::abs(n.y()) < 1e-9)
+        m_yaw = 0.;
+    else
+        m_yaw = std::atan2(n.x(), n.y());
+    m_dist = std::max(m_dist, 60.0);
+    Refresh();
+}
+
+Vec3d CADSolidView::to_world(const Vec2d &uv) const
+{
+    return m_plane_origin + m_plane_x * uv.x() + m_plane_y * uv.y();
+}
+
+void CADSolidView::screen_ray(int sx, int sy, Vec3d &origin, Vec3d &dir) const
+{
+    const double x = (sx - m_vw * 0.5) / m_pixels_per_mm;
+    const double y = -(sy - m_vh * 0.5) / m_pixels_per_mm;
+    origin = m_eye + m_right * x + m_up * y;
+    dir = m_forward;
+}
+
+double CADSolidView::plane_span() const { return std::max(40.0, m_radius * 1.6); }
+
+Vec3d CADSolidView::origin_to_world(int plane, const Vec2d &uv) const
+{
+    if (plane == 2)
+        return Vec3d(uv.x(), 0., uv.y());
+    if (plane == 3)
+        return Vec3d(0., uv.x(), uv.y());
+    return Vec3d(uv.x(), uv.y(), 0.);
+}
+
+void CADSolidView::set_origin_planes(bool xy, bool xz, bool yz)
+{
+    m_show_xy = xy;
+    m_show_xz = xz;
+    m_show_yz = yz;
+    Refresh();
+}
+
+void CADSolidView::set_show_workplane(bool on)
+{
+    m_show_workplane = on;
+    Refresh();
+}
+
+bool CADSolidView::hit_workplane(int sx, int sy, Vec2d &uv) const
+{
+    if (m_pixels_per_mm <= 0.)
+        return false;
+    Vec3d origin, dir;
+    screen_ray(sx, sy, origin, dir);
+    const double den = dir.dot(m_plane_n);
+    if (std::abs(den) < 1e-8)
+        return false;
+    const double t = (m_plane_origin - origin).dot(m_plane_n) / den;
+    if (!std::isfinite(t))
+        return false;
+    const Vec3d hit = origin + dir * t;
+    uv = {(hit - m_plane_origin).dot(m_plane_x), (hit - m_plane_origin).dot(m_plane_y)};
+    return std::isfinite(uv.x()) && std::isfinite(uv.y());
+}
+
+int CADSolidView::pick_origin_plane(int sx, int sy, double *depth) const
+{
+    if (m_pixels_per_mm <= 0.)
+        return 0;
+    Vec3d origin, dir;
+    screen_ray(sx, sy, origin, dir);
+    const double span = plane_span();
+    double best = 1e30;
+    int best_id = 0;
+    auto consider = [&](int id, bool on, const Vec3d &n, const Vec3d &ax, const Vec3d &ay)
+    {
+        if (!on)
+            return;
+        const double den = dir.dot(n);
+        if (std::abs(den) < 1e-8)
+            return;
+        const double t = (-origin).dot(n) / den;
+        if (!std::isfinite(t) || t < 0.)
+            return;
+        const Vec3d hit = origin + dir * t;
+        const double u = hit.dot(ax);
+        const double v = hit.dot(ay);
+        if (u < -0.5 || v < -0.5 || u > span || v > span)
+            return;
+        const double z = (hit - m_eye).dot(m_forward);
+        if (z > 0.05 && z < best)
+        {
+            best = z;
+            best_id = id;
+        }
+    };
+    consider(1, m_show_xy, Vec3d::UnitZ(), Vec3d::UnitX(), Vec3d::UnitY());
+    consider(2, m_show_xz, -Vec3d::UnitY(), Vec3d::UnitX(), Vec3d::UnitZ());
+    consider(3, m_show_yz, Vec3d::UnitX(), Vec3d::UnitY(), Vec3d::UnitZ());
+    if (depth && best_id)
+        *depth = best;
+    return best_id;
 }
 
 void CADSolidView::update_camera(int width, int height)
@@ -741,7 +1462,15 @@ void CADSolidView::update_camera(int width, int height)
     const Vec3d offset(cp * std::sin(m_yaw), cp * std::cos(m_yaw), sp);
     m_eye = m_target + offset * m_dist;
     m_forward = (m_target - m_eye).normalized();
-    m_right = m_forward.cross(Vec3d::UnitZ()).normalized();
+    // FreeCAD / Solidcraft: when the view looks down a workplane, world Z is
+    // parallel to the camera so the turntable up-vector has to come from the plane.
+    Vec3d world_up = Vec3d::UnitZ();
+    if (std::abs(m_forward.dot(world_up)) > 0.95)
+        world_up = m_plane_y.squaredNorm() > 0.25 ? m_plane_y : Vec3d::UnitY();
+    Vec3d right = m_forward.cross(world_up);
+    if (right.squaredNorm() < 1e-10)
+        right = m_forward.cross(Vec3d::UnitX());
+    m_right = right.normalized();
     m_up = m_right.cross(m_forward).normalized();
 }
 
@@ -757,47 +1486,52 @@ bool CADSolidView::project(const Vec3d &p, double &sx, double &sy, double &depth
     return true;
 }
 
-int CADSolidView::pick_face(int sx, int sy)
+int CADSolidView::pick_face(int sx, int sy, double *depth)
 {
     const wxSize sz = GetClientSize();
     update_camera(sz.x, sz.y);
     if (m_pixels_per_mm <= 0. || m_mesh.indices.empty())
         return -1;
-    const double x = (sx - m_vw * 0.5) / m_pixels_per_mm;
-    const double y = -(sy - m_vh * 0.5) / m_pixels_per_mm;
-    const Vec3d dir = m_forward;
-    const Vec3d origin = m_target + m_right * x + m_up * y - m_forward * (m_dist + m_radius);
-    double best = 1e30;
+    // Same test as the rasterizer: the triangle drawn on top at this pixel.
+    const float px = float(sx) + 0.5f;
+    const float py = float(sy) + 0.5f;
+    float best_z = 1e30f;
     int best_tri = -1;
     for (int t = 0; t < int(m_mesh.indices.size()); ++t)
     {
-        const Vec3d v0 = m_mesh.vertices[size_t(m_mesh.indices[t][0])].cast<double>();
-        const Vec3d v1 = m_mesh.vertices[size_t(m_mesh.indices[t][1])].cast<double>();
-        const Vec3d v2 = m_mesh.vertices[size_t(m_mesh.indices[t][2])].cast<double>();
-        const Vec3d e1 = v1 - v0;
-        const Vec3d e2 = v2 - v0;
-        const Vec3d pvec = dir.cross(e2);
-        const double det = e1.dot(pvec);
-        if (std::abs(det) < 1e-10)
-            continue;
-        const double inv = 1.0 / det;
-        const Vec3d s = origin - v0;
-        const double u = s.dot(pvec) * inv;
-        if (u < 0. || u > 1.)
-            continue;
-        const Vec3d q = s.cross(e1);
-        const double v = dir.dot(q) * inv;
-        if (v < 0. || u + v > 1.)
-            continue;
-        const double dist = e2.dot(q) * inv;
-        if (dist > 1e-4 && dist < best)
+        double sxp[3], syp[3], sdp[3];
+        bool ok = true;
+        for (int k = 0; k < 3; ++k)
         {
-            best = dist;
+            const Vec3d p = m_mesh.vertices[size_t(m_mesh.indices[t][k])].cast<double>();
+            if (!project(p, sxp[k], syp[k], sdp[k]))
+                ok = false;
+        }
+        if (!ok)
+            continue;
+        const float x0 = float(sxp[0]), y0 = float(syp[0]), z0 = float(sdp[0]);
+        const float x1 = float(sxp[1]), y1 = float(syp[1]), z1 = float(sdp[1]);
+        const float x2 = float(sxp[2]), y2 = float(syp[2]), z2 = float(sdp[2]);
+        const float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (std::abs(area) < 0.5f)
+            continue;
+        const float inv = 1.f / area;
+        const float w0 = ((x1 - px) * (y2 - py) - (y1 - py) * (x2 - px)) * inv;
+        const float w1 = ((x2 - px) * (y0 - py) - (y2 - py) * (x0 - px)) * inv;
+        const float w2 = 1.f - w0 - w1;
+        if (w0 < 0.f || w1 < 0.f || w2 < 0.f)
+            continue;
+        const float z = w0 * z0 + w1 * z1 + w2 * z2;
+        if (z < best_z)
+        {
+            best_z = z;
             best_tri = t;
         }
     }
     if (best_tri < 0 || size_t(best_tri) >= m_tri_face.size())
         return -1;
+    if (depth)
+        *depth = double(best_z);
     return m_tri_face[size_t(best_tri)];
 }
 
@@ -811,16 +1545,14 @@ void CADSolidView::on_paint(wxPaintEvent &)
     dc.Clear();
     if (sz.x < 2 || sz.y < 2)
         return;
-    if (m_mesh.indices.empty())
-    {
-        dc.SetTextForeground(dark ? wxColour(160, 170, 180) : wxColour(80, 90, 100));
-        dc.DrawText(_L("Extrude a sketch to see the part here"), FromDIP(12), FromDIP(12));
-        return;
-    }
     const int step = m_fast ? 2 : 1;
     const int rw = std::max(1, sz.x / step);
     const int rh = std::max(1, sz.y / step);
     update_camera(rw, rh);
+    if (m_sketch)
+        m_sketch->set_pick_scale(m_pixels_per_mm);
+    if (!m_mesh.indices.empty())
+    {
     std::vector<float> zbuf(size_t(rw * rh), 1e30f);
     std::vector<unsigned char> rgb(size_t(rw * rh * 3));
     const unsigned char br = bg.Red(), bgc = bg.Green(), bb = bg.Blue();
@@ -917,11 +1649,58 @@ void CADSolidView::on_paint(wxPaintEvent &)
     // Preview goes in first so the solid covers the part of a cut that is inside it.
     fill_mesh(m_preview_add, 40, 190, 80);
     fill_mesh(m_preview_cut, 210, 60, 60);
+    if (m_sketch)
+    {
+        const double lift = 0.08;
+        auto fill_region = [&](const ExPolygon &ep, int cr, int cg, int cb)
+        {
+            const std::vector<Vec2d> tris = triangulate_expolygon_2d(ep);
+            for (size_t i = 0; i + 2 < tris.size(); i += 3)
+            {
+                double sx[3], sy[3], sd[3];
+                bool ok = true;
+                for (int k = 0; k < 3; ++k)
+                    if (!project(to_world(tris[i + size_t(k)]) + m_plane_n * lift, sx[k], sy[k], sd[k]))
+                        ok = false;
+                if (!ok)
+                    continue;
+                fill_tri(float(sx[0]), float(sy[0]), float(sd[0]), float(sx[1]), float(sy[1]), float(sd[1]),
+                         float(sx[2]), float(sy[2]), float(sd[2]), cr, cg, cb);
+            }
+        };
+        for (size_t i = 0; i < m_sketch->regions().size(); ++i)
+        {
+            int cr = 70, cg = 140, cb = 210;
+            if (m_sketch->selected_regions().count(int(i)))
+            {
+                cr = 255;
+                cg = 150;
+                cb = 40;
+            }
+            else if (int(i) == m_sketch->hover_region())
+            {
+                cr = 90;
+                cg = 170;
+                cb = 230;
+            }
+            else
+                continue;
+            fill_region(m_sketch->regions()[i], cr, cg, cb);
+        }
+        for (int id : m_sketch->selected_entities())
+        {
+            if (id < 0 || size_t(id) >= m_sketch->entities().size())
+                continue;
+            for (const Polygon &poly : m_sketch->closed_polygons(m_sketch->entities()[size_t(id)]))
+                fill_region(ExPolygon(poly), 255, 150, 40);
+        }
+    }
     wxImage img(rw, rh, false);
     std::memcpy(img.GetData(), rgb.data(), rgb.size());
     if (step != 1)
         img.Rescale(sz.x, sz.y, wxIMAGE_QUALITY_NEAREST);
     dc.DrawBitmap(wxBitmap(img), 0, 0, false);
+    }
 
     auto draw_seg = [&](const Vec3d &a, const Vec3d &b, const wxColour &col, int width)
     {
@@ -945,6 +1724,33 @@ void CADSolidView::on_paint(wxPaintEvent &)
             draw_seg(e.first, e.second, wxColour(255, 220, 120), 2);
         draw_seg(face.origin, face.origin + face.normal * std::max(8.0, m_radius * 0.3), wxColour(255, 210, 60), 3);
     }
+    if (m_edge_select)
+    {
+        auto faces_camera = [&](int fi)
+        {
+            if (fi < 0 || size_t(fi) >= m_faces.size())
+                return false;
+            return m_faces[size_t(fi)].normal.dot(m_forward) < 0.08;
+        };
+        for (size_t i = 0; i < m_edges.size(); ++i)
+        {
+            if (m_edges[i].face1 < 0)
+                continue;
+            if (!faces_camera(m_edges[i].face0) && !faces_camera(m_edges[i].face1))
+                continue;
+            if (int(i) == m_hover_edge || m_picked_edges.count(int(i)))
+                continue;
+            draw_seg(m_edges[i].a, m_edges[i].b, wxColour(160, 175, 195), 1);
+        }
+    }
+    if (m_hover_edge >= 0 && size_t(m_hover_edge) < m_edges.size() && !m_picked_edges.count(m_hover_edge))
+        draw_seg(m_edges[size_t(m_hover_edge)].a, m_edges[size_t(m_hover_edge)].b, wxColour(255, 200, 80), 3);
+    for (int id : m_picked_edges)
+    {
+        if (id < 0 || size_t(id) >= m_edges.size())
+            continue;
+        draw_seg(m_edges[size_t(id)].a, m_edges[size_t(id)].b, wxColour(255, 120, 40), 4);
+    }
     auto draw_cage = [&](const indexed_triangle_set &mesh, const wxColour &col)
     {
         for (const stl_triangle_vertex_indices &tri : mesh.indices)
@@ -959,29 +1765,245 @@ void CADSolidView::on_paint(wxPaintEvent &)
     };
     draw_cage(m_preview_add, wxColour(40, 210, 90));
     draw_cage(m_preview_cut, wxColour(230, 70, 70));
+    draw_origin_planes(dc, sz.x, sz.y);
+    draw_sketch(dc, sz.x, sz.y);
     dc.SetTextForeground(dark ? wxColour(180, 188, 196) : wxColour(50, 60, 70));
-    dc.DrawText(m_picked.empty() ? _L("Left-click a face. Shift-click adds faces. Wheel zooms.")
-                                 : _L("Green preview extrudes. Red preview cuts. Shift-click adds faces."),
+    dc.DrawText(_L("Sketch on the workplane. Right-drag orbits, middle-drag pans, wheel zooms. Look At Sketch squares the view."),
                 FromDIP(8), FromDIP(8));
+}
+
+void CADSolidView::draw_origin_planes(wxDC &dc, int width, int height)
+{
+    update_camera(width, height);
+    auto draw_seg = [&](const Vec3d &a, const Vec3d &b, const wxColour &col, int width_px)
+    {
+        double ax, ay, ad, bx, by, bd;
+        if (!project(a, ax, ay, ad) || !project(b, bx, by, bd))
+            return;
+        dc.SetPen(wxPen(col, width_px));
+        dc.DrawLine(wxPoint(int(std::lround(ax)), int(std::lround(ay))),
+                    wxPoint(int(std::lround(bx)), int(std::lround(by))));
+    };
+    const double span = plane_span();
+    const double step = std::max(5.0, span / 8.0);
+    auto grid = [&](int plane, const wxColour &col)
+    {
+        for (double g = 0.; g <= span + 0.01; g += step)
+        {
+            draw_seg(origin_to_world(plane, {0., g}), origin_to_world(plane, {span, g}), col, 1);
+            draw_seg(origin_to_world(plane, {g, 0.}), origin_to_world(plane, {g, span}), col, 1);
+        }
+        draw_seg(origin_to_world(plane, {0., 0.}), origin_to_world(plane, {span, 0.}), col, 2);
+        draw_seg(origin_to_world(plane, {0., 0.}), origin_to_world(plane, {0., span}), col, 2);
+        draw_seg(origin_to_world(plane, {span, 0.}), origin_to_world(plane, {span, span}), col, 1);
+        draw_seg(origin_to_world(plane, {0., span}), origin_to_world(plane, {span, span}), col, 1);
+    };
+    if (m_show_xy)
+        grid(1, wxColour(70, 130, 220));
+    if (m_show_xz)
+        grid(2, wxColour(70, 180, 110));
+    if (m_show_yz)
+        grid(3, wxColour(210, 90, 90));
+}
+
+void CADSolidView::draw_sketch(wxDC &dc, int width, int height)
+{
+    update_camera(width, height);
+    auto draw_seg = [&](const Vec3d &a, const Vec3d &b, const wxColour &col, int width_px,
+                        wxPenStyle style = wxPENSTYLE_SOLID)
+    {
+        double ax, ay, ad, bx, by, bd;
+        if (!project(a, ax, ay, ad) || !project(b, bx, by, bd))
+            return;
+        dc.SetPen(wxPen(col, width_px, style));
+        dc.DrawLine(wxPoint(int(std::lround(ax)), int(std::lround(ay))),
+                    wxPoint(int(std::lround(bx)), int(std::lround(by))));
+    };
+    const double grid = m_sketch ? std::max(0.01, m_sketch->grid()) : 1.0;
+    const double span = plane_span();
+    const wxColour axis_col = IsDarkMode() ? wxColour(90, 160, 220) : wxColour(40, 90, 160);
+    if (m_show_workplane)
+    {
+        const int n = int(std::ceil(span / grid));
+        const wxColour gcol = IsDarkMode() ? wxColour(48, 54, 61) : wxColour(200, 208, 216);
+        for (int i = -n; i <= n; ++i)
+        {
+            const double g = i * grid;
+            draw_seg(to_world({-span, g}), to_world({span, g}), gcol, 1);
+            draw_seg(to_world({g, -span}), to_world({g, span}), gcol, 1);
+        }
+        draw_seg(to_world({-span, 0.}), to_world({span, 0.}), wxColour(220, 80, 80), 2);
+        draw_seg(to_world({0., -span}), to_world({0., span}), wxColour(70, 170, 90), 2);
+        draw_seg(m_plane_origin, m_plane_origin + m_plane_n * std::max(8.0, m_radius * 0.25), axis_col, 2);
+    }
+
+    if (!m_sketch)
+        return;
+    auto stroke_poly = [&](const Polygon &poly, const wxColour &col, int width_px)
+    {
+        if (poly.size() < 2)
+            return;
+        for (size_t i = 0; i < poly.size(); ++i)
+        {
+            const Point &a = poly.points[i];
+            const Point &b = poly.points[(i + 1) % poly.size()];
+            draw_seg(to_world({unscale<double>(a.x()), unscale<double>(a.y())}),
+                     to_world({unscale<double>(b.x()), unscale<double>(b.y())}), col, width_px);
+        }
+    };
+    for (const ExPolygon &ep : m_sketch->reference())
+    {
+        stroke_poly(ep.contour, wxColour(70, 170, 170), 1);
+        for (const Polygon &h : ep.holes)
+            stroke_poly(h, wxColour(70, 170, 170), 1);
+    }
+    for (size_t i = 0; i < m_sketch->regions().size(); ++i)
+    {
+        wxColour col = wxColour(70, 140, 210);
+        if (m_sketch->selected_regions().count(int(i)))
+            col = wxColour(255, 150, 40);
+        else if (int(i) == m_sketch->hover_region())
+            col = wxColour(90, 170, 230);
+        stroke_poly(m_sketch->regions()[i].contour, col, 2);
+        for (const Polygon &h : m_sketch->regions()[i].holes)
+            stroke_poly(h, col, 1);
+    }
+    auto draw_entity = [&](const CADEntity &e, const wxColour &col, int width_px)
+    {
+        const wxColour ink = e.construction ? wxColour(70, 190, 190) : col;
+        const wxPenStyle style = e.construction ? wxPENSTYLE_SHORT_DASH : wxPENSTYLE_SOLID;
+        auto line = [&](const Vec2d &a, const Vec2d &b)
+        { draw_seg(to_world(a), to_world(b), ink, width_px, style); };
+        if (e.type == CADTool::Circle && e.pts.size() >= 2)
+        {
+            const double r = (e.pts[1] - e.pts[0]).norm();
+            if (r < 1e-6)
+                return;
+            Vec2d prev = e.pts[0] + Vec2d(r, 0.);
+            const int segs = 64;
+            for (int k = 1; k <= segs; ++k)
+            {
+                const double a = 2. * 3.14159265358979323846 * k / segs;
+                Vec2d next = e.pts[0] + Vec2d(r * std::cos(a), r * std::sin(a));
+                line(prev, next);
+                prev = next;
+            }
+            return;
+        }
+        if ((e.type == CADTool::Arc || e.type == CADTool::Bezier) && e.pts.size() >= (e.type == CADTool::Arc ? 3 : 4))
+        {
+            const std::vector<Vec2d> samples = sample_entity(e);
+            for (size_t i = 1; i < samples.size(); ++i)
+                line(samples[i - 1], samples[i]);
+            if (e.type == CADTool::Bezier)
+            {
+                line(e.pts[0], e.pts[1]);
+                line(e.pts[2], e.pts[3]);
+            }
+            return;
+        }
+        if (e.type == CADTool::Rect && e.pts.size() >= 2)
+        {
+            const Vec2d a = e.pts[0];
+            const Vec2d c = e.pts[1];
+            const Vec2d b{c.x(), a.y()};
+            const Vec2d d{a.x(), c.y()};
+            line(a, b);
+            line(b, c);
+            line(c, d);
+            line(d, a);
+            return;
+        }
+        for (size_t i = 1; i < e.pts.size(); ++i)
+            line(e.pts[i - 1], e.pts[i]);
+        if (e.closed && e.pts.size() >= 3)
+            line(e.pts.back(), e.pts.front());
+    };
+    for (size_t i = 0; i < m_sketch->entities().size(); ++i)
+        draw_entity(m_sketch->entities()[i],
+                    m_sketch->selected_entities().count(int(i)) ? wxColour(255, 170, 50) : wxColour(230, 236, 241), 2);
+    if (m_sketch->drawing())
+    {
+        CADEntity cur = m_sketch->current();
+        if (cur.type == CADTool::Arc)
+        {
+            while (cur.pts.size() < 3)
+                cur.pts.push_back(m_sketch->cursor());
+        }
+        else if (cur.type == CADTool::Bezier)
+        {
+            while (cur.pts.size() < 4)
+                cur.pts.push_back(m_sketch->cursor());
+        }
+        draw_entity(cur, wxColour(80, 180, 255), 2);
+        if ((cur.type == CADTool::Polyline || cur.type == CADTool::Line) && !cur.pts.empty())
+            draw_seg(to_world(cur.pts.back()), to_world(m_sketch->cursor()), wxColour(80, 180, 255), 2,
+                     wxPENSTYLE_SHORT_DASH);
+    }
 }
 
 void CADSolidView::on_left_down(wxMouseEvent &e)
 {
+    SetFocus();
     m_left_btn = true;
     m_moved = false;
+    m_sketch_click = false;
     m_press = e.GetPosition();
     m_last = m_press;
+    const wxSize sz = GetClientSize();
+    update_camera(sz.x, sz.y);
+    if (m_sketch)
+        m_sketch->set_pick_scale(m_pixels_per_mm);
+    Vec2d uv;
+    const bool on_plane = hit_workplane(e.GetPosition().x, e.GetPosition().y, uv);
+    const bool drawing_tool = m_sketch && m_sketch->tool() != CADTool::Select;
+    const bool sketch_hit = on_plane && m_sketch &&
+                            (m_sketch->drawing() || m_sketch->pick_region(uv) >= 0 ||
+                             m_sketch->pick_closed_entity(uv) >= 0 || m_sketch->pick_entity(uv) >= 0);
+    if (m_sketch && on_plane && (drawing_tool || sketch_hit || m_sketch->drawing()))
+    {
+        m_sketch->click_at(uv, e.ShiftDown(), e.AltDown());
+        m_sketch_click = true;
+        Refresh();
+    }
 }
 
 void CADSolidView::on_left_up(wxMouseEvent &e)
 {
     m_left_btn = false;
-    if (!m_moved)
+    if (m_sketch && m_sketch->dragging())
     {
-        const int face = pick_face(e.GetPosition().x, e.GetPosition().y);
-        if (e.ShiftDown())
+        m_sketch->end_drag();
+        m_sketch_click = false;
+        Refresh();
+        return;
+    }
+    if (!m_moved && !m_sketch_click)
+    {
+        double face_z = 1e30;
+        double plane_z = 1e30;
+        const int face = pick_face(e.GetPosition().x, e.GetPosition().y, &face_z);
+        const int plane = pick_origin_plane(e.GetPosition().x, e.GetPosition().y, &plane_z);
+        const int edge = m_edge_select ? pick_edge(e.GetPosition().x, e.GetPosition().y) : -1;
+        const bool use_edge = edge >= 0;
+        const bool use_plane = !use_edge && plane > 0 && (face < 0 || plane_z + 0.2 < face_z);
+        if (use_plane && origin_plane_picked)
         {
-            if (face >= 0)
+            m_picked.clear();
+            m_picked_edges.clear();
+            m_selected = -1;
+            origin_plane_picked(plane);
+        }
+        else if (e.ShiftDown())
+        {
+            if (use_edge)
+            {
+                if (m_picked_edges.count(edge))
+                    m_picked_edges.erase(edge);
+                else
+                    m_picked_edges.insert(edge);
+            }
+            else if (face >= 0)
             {
                 if (m_picked.count(face))
                     m_picked.erase(face);
@@ -989,18 +2011,31 @@ void CADSolidView::on_left_up(wxMouseEvent &e)
                     m_picked.insert(face);
                 m_selected = face;
             }
+            if (selection_changed)
+                selection_changed();
+        }
+        else if (use_edge)
+        {
+            m_picked.clear();
+            m_selected = -1;
+            m_picked_edges.clear();
+            m_picked_edges.insert(edge);
+            if (selection_changed)
+                selection_changed();
         }
         else
         {
+            m_picked_edges.clear();
             m_picked.clear();
             m_selected = face;
             if (face >= 0)
                 m_picked.insert(face);
+            if (selection_changed)
+                selection_changed();
         }
-        if (selection_changed)
-            selection_changed();
     }
     m_fast = false;
+    m_sketch_click = false;
     Refresh();
 }
 
@@ -1045,7 +2080,7 @@ void CADSolidView::on_motion(wxMouseEvent &e)
     if (m_right_btn)
     {
         m_yaw -= d.x * 0.008;
-        m_pitch = std::clamp(m_pitch - d.y * 0.008, -1.35, 1.35);
+        m_pitch = std::clamp(m_pitch - d.y * 0.008, -1.54, 1.54);
         Refresh();
         return;
     }
@@ -1067,14 +2102,40 @@ void CADSolidView::on_motion(wxMouseEvent &e)
                 (e.GetPosition() - m_press).y * (e.GetPosition() - m_press).y >
             16)
             m_moved = true;
+        if (m_sketch_click)
+        {
+            const wxSize sz = GetClientSize();
+            update_camera(sz.x, sz.y);
+            Vec2d uv;
+            if (hit_workplane(e.GetPosition().x, e.GetPosition().y, uv) && m_sketch)
+                m_sketch->move_at(uv, e.AltDown());
+            Refresh();
+        }
         return;
     }
+    const wxSize sz = GetClientSize();
+    update_camera(sz.x, sz.y);
+    Vec2d uv;
+    if (m_sketch && hit_workplane(e.GetPosition().x, e.GetPosition().y, uv))
+        m_sketch->move_at(uv, e.AltDown());
     const int hover = pick_face(e.GetPosition().x, e.GetPosition().y);
     if (hover != m_hover)
-    {
         m_hover = hover;
+    const int hedge = m_edge_select ? pick_edge(e.GetPosition().x, e.GetPosition().y) : -1;
+    if (hedge != m_hover_edge)
+        m_hover_edge = hedge;
+    Refresh();
+}
+
+void CADSolidView::on_key(wxKeyEvent &e)
+{
+    if (m_sketch)
+    {
+        m_sketch->handle_key(e);
         Refresh();
+        return;
     }
+    e.Skip();
 }
 
 void CADSolidView::on_wheel(wxMouseEvent &e)
@@ -1162,6 +2223,12 @@ void CADCanvas::set_grid(double mm)
 {
     m_grid = std::clamp(mm, 0.01, 10.0);
     Refresh();
+}
+
+void CADCanvas::set_pick_scale(double px_per_mm)
+{
+    if (px_per_mm > 0.2)
+        m_zoom = std::clamp(px_per_mm, 0.4, 80.0);
 }
 
 void CADCanvas::set_construction_mode(bool on) { m_construct_new = on; }
@@ -1378,16 +2445,30 @@ wxString CADCanvas::status_text() const
     case CADTool::Polyline:
         tool = _L("Polyline");
         break;
+    case CADTool::Arc:
+        tool = _L("Arc");
+        break;
+    case CADTool::Bezier:
+        tool = _L("Bezier");
+        break;
     }
     wxString hint;
     if (m_drawing && (m_tool == CADTool::Line || m_tool == CADTool::Polyline))
         hint = _L("click the next corner, click the start point to close, Enter to close, Esc to cancel");
+    else if (m_drawing && m_tool == CADTool::Arc)
+        hint = _L("click start, a point on the arc, then the end");
+    else if (m_drawing && m_tool == CADTool::Bezier)
+        hint = _L("click start, first handle, second handle, then end. Drag handles to edit.");
     else if (m_drawing)
         hint = _L("click to finish, Esc to cancel");
     else if (m_tool == CADTool::Select)
-        hint = _L("click a line to select it, Delete removes it");
+        hint = _L("click inside a face to extrude/cut it, drag points to edit");
     else if (m_tool == CADTool::Line || m_tool == CADTool::Polyline)
         hint = _L("click corners; the shape closes when you click the first point");
+    else if (m_tool == CADTool::Arc)
+        hint = _L("three clicks: start, through, end");
+    else if (m_tool == CADTool::Bezier)
+        hint = _L("four clicks: start, handle, handle, end. Drag handles afterward.");
     else
         hint = _L("click to start");
     return wxString::Format("%s   X %.3f  Y %.3f mm   %s", tool, m_cursor.x(), m_cursor.y(), hint);
@@ -1451,6 +2532,7 @@ Polygons CADCanvas::entity_polygons(const CADEntity &e) const
         Polygon poly;
         poly.points = {Point::new_scale(x0, y0), Point::new_scale(x1, y0), Point::new_scale(x1, y1),
                        Point::new_scale(x0, y1)};
+        poly.make_counter_clockwise();
         out.push_back(std::move(poly));
     }
     else if (e.type == CADTool::Circle && e.pts.size() >= 2)
@@ -1460,6 +2542,7 @@ Polygons CADCanvas::entity_polygons(const CADEntity &e) const
             return out;
         Polygon poly = make_circle_num_segments(scale_(r), 64);
         poly.translate(Point::new_scale(e.pts[0].x(), e.pts[0].y()));
+        poly.make_counter_clockwise();
         out.push_back(std::move(poly));
     }
     else if ((e.type == CADTool::Polyline || e.type == CADTool::Line) && e.closed && e.pts.size() >= 3)
@@ -1471,7 +2554,27 @@ Polygons CADCanvas::entity_polygons(const CADEntity &e) const
         if (poly.points.front() == poly.points.back() && poly.points.size() > 1)
             poly.points.pop_back();
         if (poly.size() >= 3)
+        {
+            poly.make_counter_clockwise();
             out.push_back(std::move(poly));
+        }
+    }
+    else if ((e.type == CADTool::Arc || e.type == CADTool::Bezier) && !e.construction)
+    {
+        const std::vector<Vec2d> samples = sample_entity(e);
+        if (samples.size() >= 3 && (samples.front() - samples.back()).norm() < 0.05)
+        {
+            Polygon poly;
+            for (const Vec2d &p : samples)
+                poly.points.push_back(Point::new_scale(p.x(), p.y()));
+            if (poly.points.size() > 1 && poly.points.front() == poly.points.back())
+                poly.points.pop_back();
+            if (poly.size() >= 3)
+            {
+                poly.make_counter_clockwise();
+                out.push_back(std::move(poly));
+            }
+        }
     }
     return out;
 }
@@ -1486,6 +2589,47 @@ ExPolygons CADCanvas::regions_from(const std::vector<CADEntity> &entities) const
 }
 
 void CADCanvas::rebuild_regions() { m_regions = regions_from(m_entities); }
+
+int CADCanvas::pick_closed_entity(const Vec2d &mm) const
+{
+    const Point p = Point::new_scale(mm.x(), mm.y());
+    int best = -1;
+    double best_area = std::numeric_limits<double>::max();
+    auto consider = [&](int idx, double area, bool hit)
+    {
+        if (!hit || area < MIN_REGION_MM2 || area >= best_area)
+            return;
+        best_area = area;
+        best = idx;
+    };
+    for (size_t i = 0; i < m_entities.size(); ++i)
+    {
+        const CADEntity &e = m_entities[i];
+        if (e.construction)
+            continue;
+        if (e.type == CADTool::Circle && e.pts.size() >= 2)
+        {
+            const double r = (e.pts[1] - e.pts[0]).norm();
+            consider(int(i), M_PI * r * r, (mm - e.pts[0]).norm() <= r + 1e-6);
+        }
+        else if (e.type == CADTool::Rect && e.pts.size() >= 2)
+        {
+            const double x0 = std::min(e.pts[0].x(), e.pts[1].x());
+            const double y0 = std::min(e.pts[0].y(), e.pts[1].y());
+            const double x1 = std::max(e.pts[0].x(), e.pts[1].x());
+            const double y1 = std::max(e.pts[0].y(), e.pts[1].y());
+            consider(int(i), (x1 - x0) * (y1 - y0),
+                     mm.x() >= x0 && mm.x() <= x1 && mm.y() >= y0 && mm.y() <= y1);
+        }
+        else if ((e.type == CADTool::Polyline || e.type == CADTool::Line) && e.closed && e.pts.size() >= 3)
+        {
+            const Polygons loops = entity_polygons(e);
+            if (!loops.empty() && contains(loops.front(), p))
+                consider(int(i), std::abs(unscale<double>(unscale<double>(loops.front().area()))), true);
+        }
+    }
+    return best;
+}
 
 int CADCanvas::pick_region(const Vec2d &mm) const
 {
@@ -1503,7 +2647,90 @@ int CADCanvas::pick_region(const Vec2d &mm) const
             best = int(i);
         }
     }
+    if (best >= 0)
+        return best;
+
+    // Interior click on a circle/rect whose Clipper face didn't contain the point.
+    const int filled = pick_closed_entity(mm);
+    if (filled < 0)
+        return -1;
+    const Polygons cover = entity_polygons(m_entities[size_t(filled)]);
+    if (cover.empty())
+        return -1;
+    for (size_t i = 0; i < m_regions.size(); ++i)
+    {
+        const Point c = m_regions[i].contour.centroid();
+        if (!contains(cover, c))
+            continue;
+        const double a = std::abs(m_regions[i].area());
+        if (a < best_area)
+        {
+            best_area = a;
+            best = int(i);
+        }
+    }
     return best;
+}
+
+ExPolygons CADCanvas::feature_profile() const
+{
+    if (!m_selected_regions.empty())
+    {
+        ExPolygons out;
+        for (int id : m_selected_regions)
+            if (id >= 0 && size_t(id) < m_regions.size())
+                out.push_back(m_regions[size_t(id)]);
+        return out;
+    }
+    if (!m_selected_entities.empty())
+    {
+        Polygons closed;
+        for (int id : m_selected_entities)
+            if (id >= 0 && size_t(id) < m_entities.size())
+                append(closed, entity_polygons(m_entities[size_t(id)]));
+        return atomic_regions(closed);
+    }
+    return m_regions;
+}
+
+std::vector<CADProfileKey> CADCanvas::feature_profile_keys() const
+{
+    std::vector<CADProfileKey> keys;
+    const ExPolygons profile = feature_profile();
+    keys.reserve(profile.size());
+    for (const ExPolygon &ep : profile)
+        keys.push_back({region_centroid_mm(ep), region_area_mm2(ep)});
+    return keys;
+}
+
+ExPolygons CADCanvas::match_profile(const ExPolygons &regions, const std::vector<CADProfileKey> &keys)
+{
+    ExPolygons out;
+    std::vector<char> used(regions.size(), 0);
+    for (const CADProfileKey &key : keys)
+    {
+        int best = -1;
+        double best_d = 1e9;
+        for (size_t i = 0; i < regions.size(); ++i)
+        {
+            if (used[i])
+                continue;
+            const double d = (region_centroid_mm(regions[i]) - key.centroid).norm();
+            if (d < best_d)
+            {
+                best_d = d;
+                best = int(i);
+            }
+        }
+        if (best < 0)
+            continue;
+        const double tol = std::max(3.0, 0.4 * std::sqrt(std::max(key.area, 1.0)));
+        if (best_d > tol)
+            continue;
+        used[size_t(best)] = 1;
+        out.push_back(regions[size_t(best)]);
+    }
+    return out;
 }
 
 int CADCanvas::pick_entity(const Vec2d &mm) const
@@ -1555,6 +2782,40 @@ int CADCanvas::pick_entity(const Vec2d &mm) const
         }
         if (e.closed && e.pts.size() >= 3)
             consider_seg(int(i), e.pts.back(), e.pts.front());
+        if (e.type == CADTool::Arc || e.type == CADTool::Bezier)
+        {
+            const std::vector<Vec2d> samples = sample_entity(e);
+            for (size_t k = 1; k < samples.size(); ++k)
+                consider_seg(int(i), samples[k - 1], samples[k]);
+            if (e.type == CADTool::Bezier && e.pts.size() >= 4)
+            {
+                consider_seg(int(i), e.pts[0], e.pts[1]);
+                consider_seg(int(i), e.pts[2], e.pts[3]);
+            }
+        }
+    }
+    return best;
+}
+
+int CADCanvas::pick_vertex(const Vec2d &mm, int &vertex) const
+{
+    const double lim = (SNAP_PX / m_zoom) * (SNAP_PX / m_zoom);
+    int best = -1;
+    double best_d = lim;
+    vertex = -1;
+    for (size_t i = 0; i < m_entities.size(); ++i)
+    {
+        const CADEntity &e = m_entities[i];
+        for (size_t k = 0; k < e.pts.size(); ++k)
+        {
+            const double d = (e.pts[k] - mm).squaredNorm();
+            if (d < best_d)
+            {
+                best_d = d;
+                best = int(i);
+                vertex = int(k);
+            }
+        }
     }
     return best;
 }
@@ -1578,6 +2839,14 @@ void CADCanvas::finish_current()
              std::abs(m_current.pts[0].y() - m_current.pts[1].y()) > 1e-6;
     else if (m_current.type == CADTool::Circle && m_current.pts.size() >= 2)
         ok = (m_current.pts[0] - m_current.pts[1]).squaredNorm() > 1e-8;
+    else if (m_current.type == CADTool::Arc && m_current.pts.size() >= 3)
+    {
+        Vec2d origin;
+        double radius = 0.;
+        ok = circle_through(m_current.pts[0], m_current.pts[1], m_current.pts[2], origin, radius);
+    }
+    else if (m_current.type == CADTool::Bezier && m_current.pts.size() >= 4)
+        ok = true;
     else if ((m_current.type == CADTool::Polyline || m_current.type == CADTool::Line) && m_current.closed &&
              m_current.pts.size() >= 3)
         ok = true;
@@ -1603,6 +2872,9 @@ void CADCanvas::cancel_current()
 {
     m_drawing = false;
     m_current = CADEntity{};
+    m_dragging = false;
+    m_drag_entity = -1;
+    m_drag_vertex = -1;
     Refresh();
     notify();
 }
@@ -1703,6 +2975,43 @@ void CADCanvas::on_paint(wxPaintEvent &)
             dc.DrawCircle(c, std::max(1, int(std::lround(r))));
             return;
         }
+        if (e.type == CADTool::Arc || e.type == CADTool::Bezier)
+        {
+            CADEntity draw = e;
+            if (m_drawing && &e == &m_current)
+            {
+                if (draw.type == CADTool::Arc && draw.pts.size() == 1)
+                    draw.pts.push_back(m_cursor);
+                else if (draw.type == CADTool::Arc && draw.pts.size() == 2)
+                    draw.pts.push_back(m_cursor);
+                else if (draw.type == CADTool::Bezier && draw.pts.size() < 4)
+                    while (draw.pts.size() < 4)
+                        draw.pts.push_back(m_cursor);
+            }
+            if ((draw.type == CADTool::Arc && draw.pts.size() >= 3) ||
+                (draw.type == CADTool::Bezier && draw.pts.size() >= 4))
+            {
+                const std::vector<Vec2d> samples = sample_entity(draw);
+                for (size_t i = 1; i < samples.size(); ++i)
+                    dc.DrawLine(to_screen(samples[i - 1]), to_screen(samples[i]));
+                if (draw.type == CADTool::Bezier && draw.pts.size() >= 4)
+                {
+                    dc.SetPen(wxPen(ink, 1, wxPENSTYLE_SHORT_DASH));
+                    dc.DrawLine(to_screen(draw.pts[0]), to_screen(draw.pts[1]));
+                    dc.DrawLine(to_screen(draw.pts[2]), to_screen(draw.pts[3]));
+                    dc.SetPen(wxPen(ink, width, e.construction ? wxPENSTYLE_SHORT_DASH : wxPENSTYLE_SOLID));
+                }
+            }
+            else if (draw.pts.size() >= 2)
+                dc.DrawLine(to_screen(draw.pts[0]), to_screen(draw.pts.back()));
+            for (const Vec2d &p : draw.pts)
+            {
+                const wxPoint s = to_screen(p);
+                dc.SetBrush(wxBrush(ink));
+                dc.DrawCircle(s, 3);
+            }
+            return;
+        }
         if (e.type == CADTool::Rect && e.pts.size() >= 2)
         {
             const wxPoint a = to_screen(e.pts[0]);
@@ -1734,37 +3043,60 @@ void CADCanvas::on_paint(wxPaintEvent &)
     }
 }
 
-void CADCanvas::on_left_down(wxMouseEvent &e)
+void CADCanvas::click_at(const Vec2d &raw, bool shift, bool alt)
 {
-    SetFocus();
-    if (e.MiddleIsDown())
-        return;
-    const Vec2d raw = to_mm(e.GetPosition());
-    const Vec2d mm = snap(raw, e.AltDown());
+    const Vec2d mm = snap(raw, alt);
     m_cursor = mm;
 
     if (m_tool == CADTool::Select)
     {
-        const int ent = pick_entity(mm);
-        const int region = ent < 0 ? pick_region(mm) : -1;
-        if (!e.ShiftDown())
+        int vertex = -1;
+        const int vert_ent = pick_vertex(raw, vertex);
+        if (vert_ent >= 0 && vertex >= 0)
+        {
+            if (!shift)
+            {
+                m_selected_regions.clear();
+                m_selected_entities.clear();
+            }
+            m_selected_entities.insert(vert_ent);
+            push_undo();
+            m_dragging = true;
+            m_drag_entity = vert_ent;
+            m_drag_vertex = vertex;
+            Refresh();
+            notify();
+            return;
+        }
+        // Use the raw click so grid snap cannot pull an interior face click onto a curve.
+        const int region = pick_region(raw);
+        const int filled = region < 0 ? pick_closed_entity(raw) : -1;
+        const int ent = (region < 0 && filled < 0) ? pick_entity(raw) : -1;
+        if (!shift)
         {
             m_selected_regions.clear();
             m_selected_entities.clear();
         }
-        if (ent >= 0)
-        {
-            if (m_selected_entities.count(ent))
-                m_selected_entities.erase(ent);
-            else
-                m_selected_entities.insert(ent);
-        }
-        else if (region >= 0)
+        if (region >= 0)
         {
             if (m_selected_regions.count(region))
                 m_selected_regions.erase(region);
             else
                 m_selected_regions.insert(region);
+        }
+        else if (filled >= 0)
+        {
+            if (m_selected_entities.count(filled))
+                m_selected_entities.erase(filled);
+            else
+                m_selected_entities.insert(filled);
+        }
+        else if (ent >= 0)
+        {
+            if (m_selected_entities.count(ent))
+                m_selected_entities.erase(ent);
+            else
+                m_selected_entities.insert(ent);
         }
         Refresh();
         notify();
@@ -1772,6 +3104,7 @@ void CADCanvas::on_left_down(wxMouseEvent &e)
     }
 
     const bool chain = m_tool == CADTool::Polyline || m_tool == CADTool::Line;
+    const bool multi = m_tool == CADTool::Arc || m_tool == CADTool::Bezier;
     if (!m_drawing)
     {
         m_drawing = true;
@@ -1779,7 +3112,7 @@ void CADCanvas::on_left_down(wxMouseEvent &e)
         m_current.type = m_tool;
         m_current.construction = m_construct_new;
         m_current.pts.push_back(mm);
-        if (!chain)
+        if (!chain && !multi)
             m_current.pts.push_back(mm);
         Refresh();
         notify();
@@ -1805,8 +3138,75 @@ void CADCanvas::on_left_down(wxMouseEvent &e)
         return;
     }
 
+    if (multi)
+    {
+        m_current.pts.push_back(mm);
+        const int need = m_tool == CADTool::Arc ? 3 : 4;
+        if (int(m_current.pts.size()) >= need)
+            finish_current();
+        else
+        {
+            Refresh();
+            notify();
+        }
+        return;
+    }
+
     m_current.pts.back() = mm;
     finish_current();
+}
+
+void CADCanvas::end_drag()
+{
+    if (!m_dragging)
+        return;
+    m_dragging = false;
+    m_drag_entity = -1;
+    m_drag_vertex = -1;
+    rebuild_regions();
+    Refresh();
+    commit_edit();
+}
+
+void CADCanvas::move_at(const Vec2d &raw, bool alt)
+{
+    m_cursor = snap(raw, alt);
+    if (m_dragging && m_drag_entity >= 0 && size_t(m_drag_entity) < m_entities.size() &&
+        m_drag_vertex >= 0 && size_t(m_drag_vertex) < m_entities[size_t(m_drag_entity)].pts.size())
+    {
+        m_entities[size_t(m_drag_entity)].pts[size_t(m_drag_vertex)] = m_cursor;
+        Refresh();
+        notify();
+        return;
+    }
+    if (m_drawing && !m_current.pts.empty())
+    {
+        if (m_tool == CADTool::Polyline || m_tool == CADTool::Line)
+        {
+        }
+        else if (m_tool == CADTool::Arc || m_tool == CADTool::Bezier)
+        {
+        }
+        else if (m_current.pts.size() >= 2)
+            m_current.pts.back() = m_cursor;
+        else
+            m_current.pts.push_back(m_cursor);
+    }
+    const int hover = pick_region(raw);
+    if (hover != m_hover_region)
+        m_hover_region = hover;
+    Refresh();
+    notify();
+}
+
+void CADCanvas::handle_key(wxKeyEvent &e) { on_key(e); }
+
+void CADCanvas::on_left_down(wxMouseEvent &e)
+{
+    SetFocus();
+    if (e.MiddleIsDown())
+        return;
+    click_at(to_mm(e.GetPosition()), e.ShiftDown(), e.AltDown());
 }
 
 void CADCanvas::on_left_up(wxMouseEvent &) {}
@@ -1822,23 +3222,7 @@ void CADCanvas::on_motion(wxMouseEvent &e)
         notify();
         return;
     }
-    m_cursor = snap(to_mm(e.GetPosition()), e.AltDown());
-    if (m_drawing && !m_current.pts.empty())
-    {
-        if (m_tool == CADTool::Polyline || m_tool == CADTool::Line)
-        {
-            // rubber-band is the cursor; keep last committed point
-        }
-        else if (m_current.pts.size() >= 2)
-            m_current.pts.back() = m_cursor;
-        else
-            m_current.pts.push_back(m_cursor);
-    }
-    const int hover = pick_region(m_cursor);
-    if (hover != m_hover_region)
-        m_hover_region = hover;
-    Refresh();
-    notify();
+    move_at(to_mm(e.GetPosition()), e.AltDown());
 }
 
 void CADCanvas::on_wheel(wxMouseEvent &e)
@@ -1894,143 +3278,236 @@ void CADCanvas::on_size(wxSizeEvent &) { Refresh(); }
 CADPanel::CADPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY)
 {
     SetBackgroundColour(UIColors::PanelBackground());
-    auto *root = new wxBoxSizer(wxHORIZONTAL);
 
+    m_canvas = new CADCanvas(this);
+    m_canvas->Hide();
+    m_canvas->changed = [this]()
+    {
+        update_status();
+        update_preview();
+        if (m_view)
+            m_view->Refresh();
+    };
+    m_canvas->committed = [this]() { on_sketch_commit(); };
+    m_view = new CADSolidView(this);
+    m_view->set_sketch(m_canvas);
+    m_view->selection_changed = [this]()
+    {
+        update_status();
+        update_preview();
+        if (m_workbench == CADWorkbench::Sketch && m_view && m_view->picked_faces().size() == 1 && m_canvas &&
+            m_canvas->tool() == CADTool::Select && !m_canvas->drawing() && !m_canvas->dragging())
+            sketch_on_face();
+    };
+    m_view->origin_plane_picked = [this](int plane) { sketch_on_origin(plane); };
+
+    auto *root = new wxBoxSizer(wxVERTICAL);
+    auto *wb = new wxBoxSizer(wxHORIZONTAL);
+    auto make_wb = [&](wxToggleButton *&btn, CADWorkbench which, const wxString &label)
+    {
+        btn = new wxToggleButton(this, wxID_ANY, label, wxDefaultPosition, wxSize(FromDIP(88), FromDIP(28)));
+        style_tool_button(btn, which == CADWorkbench::Sketch);
+        btn->SetValue(which == CADWorkbench::Sketch);
+        btn->Bind(wxEVT_TOGGLEBUTTON, [this, which](wxCommandEvent &) { set_workbench(which); });
+        wb->Add(btn, 0, wxLEFT | wxTOP | wxBOTTOM, FromDIP(6));
+    };
+    make_wb(m_wb_sketch, CADWorkbench::Sketch, _L("Sketch"));
+    make_wb(m_wb_part, CADWorkbench::Part, _L("Part"));
+    auto *wb_hint = new wxStaticText(this, wxID_ANY, _L("  Workstation"));
+    wb_hint->SetForegroundColour(UIColors::PanelForeground());
+    wb->Add(wb_hint, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(8));
+    root->Add(wb, 0, wxEXPAND);
+
+    auto *body = new wxBoxSizer(wxHORIZONTAL);
+    m_left_scroll = new ScrollablePanel(this);
+    m_left_scroll->SetMinSize(wxSize(FromDIP(124), FromDIP(80)));
+    m_left_scroll->SetBackgroundColour(UIColors::PanelBackground());
+    wxWindow *left = m_left_scroll->GetContentPanel();
+    left->SetBackgroundColour(UIColors::PanelBackground());
     auto *tools = new wxBoxSizer(wxVERTICAL);
+    auto tag = [&](wxWindow *w, bool sketch, bool part)
+    {
+        if (sketch)
+            m_ui_sketch.push_back(w);
+        if (part)
+            m_ui_part.push_back(w);
+    };
     tools->AddSpacer(8);
     auto add_tool = [&](CADTool t, const wxString &label)
     {
-        auto *btn = new wxToggleButton(this, wxID_ANY, label, wxDefaultPosition, wxSize(FromDIP(92), FromDIP(32)));
+        auto *btn = new wxToggleButton(left, wxID_ANY, label, wxDefaultPosition, wxSize(FromDIP(92), FromDIP(32)));
         style_tool_button(btn, t == CADTool::Select);
         btn->SetValue(t == CADTool::Select);
         btn->Bind(wxEVT_TOGGLEBUTTON, [this, t](wxCommandEvent &) { on_tool(t); });
         tools->Add(btn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
         m_tools.emplace_back(t, btn);
+        tag(btn, true, t == CADTool::Select);
     };
     add_tool(CADTool::Select, _L("Select"));
     add_tool(CADTool::Line, _L("Line"));
     add_tool(CADTool::Rect, _L("Rectangle"));
     add_tool(CADTool::Circle, _L("Circle"));
+    add_tool(CADTool::Arc, _L("Arc"));
+    add_tool(CADTool::Bezier, _L("Bezier"));
     add_tool(CADTool::Polyline, _L("Polyline"));
 
-    auto *del = new wxButton(this, wxID_ANY, _L("Delete"));
+    auto *del = new wxButton(left, wxID_ANY, _L("Delete"));
     del->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { m_canvas->delete_selection(); });
     tools->Add(del, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *undo = new wxButton(this, wxID_ANY, _L("Undo"));
+    tag(del, true, false);
+    auto *undo = new wxButton(left, wxID_ANY, _L("Undo"));
     undo->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { m_canvas->undo(); });
     tools->Add(undo, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *clear = new wxButton(this, wxID_ANY, _L("Clear"));
+    tag(undo, true, false);
+    auto *clear = new wxButton(left, wxID_ANY, _L("Clear"));
     clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { m_canvas->clear_sketch(); });
     tools->Add(clear, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *grid_lbl = new wxStaticText(this, wxID_ANY, _L("Grid mm"));
+    tag(clear, true, false);
+    auto *grid_lbl = new wxStaticText(left, wxID_ANY, _L("Grid mm"));
     grid_lbl->SetForegroundColour(UIColors::PanelForeground());
     tools->Add(grid_lbl, 0, wxLEFT | wxRIGHT, FromDIP(6));
-    auto *grid = new wxSpinCtrlDouble(this, wxID_ANY, "1.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.01,
+    tag(grid_lbl, true, false);
+    auto *grid = new wxSpinCtrlDouble(left, wxID_ANY, "1.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.01,
                                       10.0, 1.0, 0.01);
     grid->SetDigits(2);
     grid->Bind(wxEVT_SPINCTRLDOUBLE, [this](wxCommandEvent &evt)
                {
                    if (m_canvas)
                        m_canvas->set_grid(static_cast<wxSpinCtrlDouble *>(evt.GetEventObject())->GetValue());
+                   if (m_view)
+                       m_view->Refresh();
                });
     tools->Add(grid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *construct = new wxToggleButton(this, wxID_ANY, _L("Construct"));
+    tag(grid, true, false);
+    auto *construct = new wxToggleButton(left, wxID_ANY, _L("Construct"));
     construct->Bind(wxEVT_TOGGLEBUTTON, [this, construct](wxCommandEvent &)
                     {
                         if (m_canvas)
                             m_canvas->set_construction_mode(construct->GetValue());
                     });
     tools->Add(construct, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *as_construct = new wxButton(this, wxID_ANY, _L("As construction"));
+    tag(construct, true, false);
+    auto *as_construct = new wxButton(left, wxID_ANY, _L("As construction"));
     as_construct->Bind(wxEVT_BUTTON, [this](wxCommandEvent &)
                        {
                            if (m_canvas)
                                m_canvas->toggle_construction_selected();
                        });
     tools->Add(as_construct, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *horiz = new wxButton(this, wxID_ANY, _L("Horizontal"));
+    tag(as_construct, true, false);
+    auto *horiz = new wxButton(left, wxID_ANY, _L("Horizontal"));
     horiz->Bind(wxEVT_BUTTON, [this](wxCommandEvent &)
                 {
                     if (m_canvas && !m_canvas->constrain_selected(true, false, false, 0))
                         show_error(this, _L("Select a line first."));
                 });
     tools->Add(horiz, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *vert = new wxButton(this, wxID_ANY, _L("Vertical"));
+    tag(horiz, true, false);
+    auto *vert = new wxButton(left, wxID_ANY, _L("Vertical"));
     vert->Bind(wxEVT_BUTTON, [this](wxCommandEvent &)
                {
                    if (m_canvas && !m_canvas->constrain_selected(false, true, false, 0))
                        show_error(this, _L("Select a line first."));
                });
     tools->Add(vert, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *len = new wxSpinCtrlDouble(this, wxID_ANY, "10.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.01,
+    tag(vert, true, false);
+    auto *len = new wxSpinCtrlDouble(left, wxID_ANY, "10.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.01,
                                      10000.0, 10.0, 0.1);
     len->SetDigits(3);
     tools->Add(len, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    auto *set_len = new wxButton(this, wxID_ANY, _L("Set length"));
+    tag(len, true, false);
+    auto *set_len = new wxButton(left, wxID_ANY, _L("Set length"));
     set_len->Bind(wxEVT_BUTTON, [this, len](wxCommandEvent &)
                   {
                       if (m_canvas && !m_canvas->constrain_selected(false, false, true, len->GetValue()))
                           show_error(this, _L("Select a line or circle first."));
                   });
     tools->Add(set_len, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
-    tools->AddStretchSpacer(1);
-
-    m_canvas = new CADCanvas(this);
-    m_canvas->changed = [this]()
+    tag(set_len, true, false);
+    auto *planes_lbl = new wxStaticText(left, wxID_ANY, _L("Origin planes"));
+    planes_lbl->SetForegroundColour(UIColors::PanelForeground());
+    tools->Add(planes_lbl, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    tag(planes_lbl, true, true);
+    auto add_plane = [&](wxToggleButton *&btn, const wxString &label, bool on)
     {
-        update_status();
-        update_preview();
+        btn = new wxToggleButton(left, wxID_ANY, label, wxDefaultPosition, wxSize(FromDIP(92), FromDIP(28)));
+        btn->SetValue(on);
+        style_tool_button(btn, on);
+        btn->Bind(wxEVT_TOGGLEBUTTON, [this, btn](wxCommandEvent &)
+                  {
+                      style_tool_button(btn, btn->GetValue());
+                      sync_origin_planes();
+                  });
+        tools->Add(btn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(6));
+        tag(btn, true, true);
     };
-    m_canvas->committed = [this]() { on_sketch_commit(); };
-    m_view = new CADSolidView(this);
-    m_view->selection_changed = [this]()
-    {
-        update_status();
-        update_preview();
-    };
+    add_plane(m_plane_xy, _L("XY"), true);
+    add_plane(m_plane_xz, _L("XZ"), true);
+    add_plane(m_plane_yz, _L("YZ"), true);
+    add_plane(m_plane_work, _L("Workplane"), true);
+    m_left_scroll->SetContentSizer(tools);
 
+    m_right_scroll = new ScrollablePanel(this);
+    m_right_scroll->SetMinSize(wxSize(FromDIP(220), FromDIP(80)));
+    m_right_scroll->SetBackgroundColour(UIColors::PanelBackground());
+    wxWindow *right_host = m_right_scroll->GetContentPanel();
+    right_host->SetBackgroundColour(UIColors::PanelBackground());
     auto *right = new wxBoxSizer(wxVERTICAL);
-    auto *title = new wxStaticText(this, wxID_ANY, _L("Solid"));
+    auto *title = new wxStaticText(right_host, wxID_ANY, _L("Solid"));
     wxFont f = title->GetFont();
     f.MakeBold();
     title->SetFont(f);
     title->SetForegroundColour(UIColors::PanelForeground());
     right->Add(title, 0, wxALL, FromDIP(8));
+    tag(title, false, true);
     auto *hint = new wxStaticText(
-        this, wxID_ANY,
-        _L("Shift-click faces to extrude or cut only those. Green is the extrude preview, red is the cut. History rebuilds the part. Wheel zooms without stretching it."));
-    hint->Wrap(FromDIP(200));
+        right_host, wxID_ANY,
+        _L("Sketch on the workplane in the 3D view. Click a part face to sketch on it. Click an origin plane to sketch there. Click a sketch in History to edit it; the part rebuilds."));
+    hint->Wrap(FromDIP(196));
     hint->SetForegroundColour(UIColors::PanelForeground());
     right->Add(hint, 0, wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    m_from_lbl = new wxStaticText(this, wxID_ANY, _L("From Z (mm)"));
+    tag(hint, true, true);
+    m_from_lbl = new wxStaticText(right_host, wxID_ANY, _L("From Z (mm)"));
     m_from_lbl->SetForegroundColour(UIColors::PanelForeground());
     right->Add(m_from_lbl, 0, wxLEFT | wxRIGHT, FromDIP(8));
-    m_from_z = new wxSpinCtrlDouble(this, wxID_ANY, "0.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.0,
+    tag(m_from_lbl, false, true);
+    m_from_z = new wxSpinCtrlDouble(right_host, wxID_ANY, "0.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.0,
                                     10000.0, 0.0, 0.5);
     m_from_z->SetDigits(2);
     m_from_z->Bind(wxEVT_SPINCTRLDOUBLE, [this](wxCommandEvent &) { update_preview(); });
     right->Add(m_from_z, 0, wxEXPAND | wxALL, FromDIP(8));
-    auto *depth_lbl = new wxStaticText(this, wxID_ANY, _L("Depth (mm)"));
+    tag(m_from_z, false, true);
+    auto *depth_lbl = new wxStaticText(right_host, wxID_ANY, _L("Depth / radius (mm)"));
     depth_lbl->SetForegroundColour(UIColors::PanelForeground());
     right->Add(depth_lbl, 0, wxLEFT | wxRIGHT, FromDIP(8));
-    m_depth = new wxSpinCtrlDouble(this, wxID_ANY, "10.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.1,
+    tag(depth_lbl, false, true);
+    m_depth = new wxSpinCtrlDouble(right_host, wxID_ANY, "10.00", wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 0.1,
                                    1000.0, 10.0, 0.5);
     m_depth->SetDigits(2);
     m_depth->Bind(wxEVT_SPINCTRLDOUBLE, [this](wxCommandEvent &) { update_preview(); });
     right->Add(m_depth, 0, wxEXPAND | wxALL, FromDIP(8));
-    auto *on_face = new wxButton(this, wxID_ANY, _L("Sketch on face"));
+    tag(m_depth, false, true);
+    auto *on_face = new wxButton(right_host, wxID_ANY, _L("Sketch on face"));
     on_face->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { sketch_on_face(); });
     right->Add(on_face, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *on_bed = new wxButton(this, wxID_ANY, _L("Sketch on bed"));
+    tag(on_face, true, true);
+    auto *on_bed = new wxButton(right_host, wxID_ANY, _L("Sketch on bed"));
     on_bed->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { sketch_on_bed(); });
     right->Add(on_bed, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    m_extrude = new wxButton(this, wxID_ANY, _L("Extrude"));
+    tag(on_bed, true, true);
+    auto *look = new wxButton(right_host, wxID_ANY, _L("Look At Sketch"));
+    look->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { look_at_sketch(); });
+    right->Add(look, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
+    tag(look, true, false);
+    m_extrude = new wxButton(right_host, wxID_ANY, _L("Extrude"));
     m_extrude->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { extrude(); });
     right->Add(m_extrude, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *preview_lbl = new wxStaticText(this, wxID_ANY, _L("Preview"));
+    tag(m_extrude, false, true);
+    auto *preview_lbl = new wxStaticText(right_host, wxID_ANY, _L("Preview"));
     preview_lbl->SetForegroundColour(UIColors::PanelForeground());
     right->Add(preview_lbl, 0, wxLEFT | wxRIGHT, FromDIP(8));
-    auto *preview = new wxChoice(this, wxID_ANY);
+    tag(preview_lbl, false, true);
+    auto *preview = new wxChoice(right_host, wxID_ANY);
     preview->Append(_L("Extrude"));
     preview->Append(_L("Cut"));
     preview->Append(_L("Off"));
@@ -2043,48 +3520,152 @@ CADPanel::CADPanel(wxWindow *parent) : wxPanel(parent, wxID_ANY)
                       update_preview();
                   });
     right->Add(preview, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *cut = new wxButton(this, wxID_ANY, _L("Cut"));
+    tag(preview, false, true);
+    auto *cut = new wxButton(right_host, wxID_ANY, _L("Cut"));
     cut->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { apply_feature(true); });
     right->Add(cut, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *fresh = new wxButton(this, wxID_ANY, _L("New part"));
+    tag(cut, false, true);
+    auto *fillet = new wxButton(right_host, wxID_ANY, _L("Fillet edges"));
+    fillet->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { apply_blend(false); });
+    right->Add(fillet, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
+    tag(fillet, false, true);
+    auto *chamfer = new wxButton(right_host, wxID_ANY, _L("Chamfer edges"));
+    chamfer->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { apply_blend(true); });
+    right->Add(chamfer, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
+    tag(chamfer, false, true);
+    auto *fresh = new wxButton(right_host, wxID_ANY, _L("New part"));
     fresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { reset_part(); });
     right->Add(fresh, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *hist_lbl = new wxStaticText(this, wxID_ANY, _L("History"));
+    tag(fresh, false, true);
+    auto *hist_lbl = new wxStaticText(right_host, wxID_ANY, _L("History"));
     hist_lbl->SetForegroundColour(UIColors::PanelForeground());
     right->Add(hist_lbl, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(8));
-    m_history = new wxListBox(this, wxID_ANY);
-    m_history->SetMinSize(wxSize(FromDIP(180), FromDIP(220)));
+    tag(hist_lbl, false, true);
+    m_history = new wxListBox(right_host, wxID_ANY);
+    m_history->SetMinSize(wxSize(FromDIP(180), FromDIP(160)));
     m_history->Bind(wxEVT_LISTBOX, [this](wxCommandEvent &) { on_history_pick(); });
-    right->Add(m_history, 1, wxEXPAND | wxALL, FromDIP(8));
-    auto *update_depth = new wxButton(this, wxID_ANY, _L("Update depth"));
+    right->Add(m_history, 0, wxEXPAND | wxALL, FromDIP(8));
+    tag(m_history, false, true);
+    auto *update_depth = new wxButton(right_host, wxID_ANY, _L("Update depth"));
     update_depth->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { update_feature_depth(); });
     right->Add(update_depth, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
-    auto *del_feat = new wxButton(this, wxID_ANY, _L("Delete feature"));
+    tag(update_depth, false, true);
+    auto *del_feat = new wxButton(right_host, wxID_ANY, _L("Delete feature"));
     del_feat->Bind(wxEVT_BUTTON, [this](wxCommandEvent &) { delete_feature(); });
     right->Add(del_feat, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, FromDIP(8));
+    tag(del_feat, false, true);
+    m_right_scroll->SetContentSizer(right);
 
-    auto *views = new wxBoxSizer(wxHORIZONTAL);
-    views->Add(m_canvas, 1, wxEXPAND);
-    views->Add(m_view, 1, wxEXPAND);
-    auto *center = new wxBoxSizer(wxVERTICAL);
-    center->Add(views, 1, wxEXPAND);
+    body->Add(m_left_scroll, 0, wxEXPAND);
+    body->Add(m_view, 1, wxEXPAND);
+    body->Add(m_right_scroll, 0, wxEXPAND);
+    root->Add(body, 1, wxEXPAND);
     m_status = new wxStaticText(this, wxID_ANY, "");
     m_status->SetForegroundColour(UIColors::PanelForeground());
-    center->Add(m_status, 0, wxEXPAND | wxALL, FromDIP(6));
-
-    root->Add(tools, 0, wxEXPAND);
-    root->Add(new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_VERTICAL), 0, wxEXPAND);
-    root->Add(center, 1, wxEXPAND);
-    root->Add(new wxStaticLine(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLI_VERTICAL), 0, wxEXPAND);
-    root->Add(right, 0, wxEXPAND);
+    root->Add(m_status, 0, wxEXPAND | wxALL, FromDIP(6));
     SetSizer(root);
     sketch_on_bed();
+    apply_workbench();
 }
 
 void CADPanel::style_tool_button(wxToggleButton *btn, bool selected)
 {
     btn->SetBackgroundColour(selected ? UIColors::TabBackgroundSelected() : UIColors::TabBackgroundNormal());
     btn->SetForegroundColour(selected ? UIColors::TabTextSelected() : UIColors::TabTextNormal());
+}
+
+void CADPanel::set_workbench(CADWorkbench wb)
+{
+    m_workbench = wb;
+    apply_workbench();
+}
+
+void CADPanel::apply_workbench()
+{
+    const bool sketch = m_workbench == CADWorkbench::Sketch;
+    if (m_wb_sketch)
+    {
+        m_wb_sketch->SetValue(sketch);
+        style_tool_button(m_wb_sketch, sketch);
+    }
+    if (m_wb_part)
+    {
+        m_wb_part->SetValue(!sketch);
+        style_tool_button(m_wb_part, !sketch);
+    }
+    for (wxWindow *w : m_ui_sketch)
+        if (w)
+            w->Show(sketch);
+    for (wxWindow *w : m_ui_part)
+        if (w)
+            w->Show(!sketch);
+    // Select and origin planes stay in both lists; the second loop would hide them
+    // on Sketch. Show anything that belongs to the active workbench.
+    if (sketch)
+    {
+        for (wxWindow *w : m_ui_sketch)
+            if (w)
+                w->Show(true);
+    }
+    else
+    {
+        for (wxWindow *w : m_ui_part)
+            if (w)
+                w->Show(true);
+    }
+    if (m_view)
+        m_view->set_edge_select(!sketch);
+    if (m_left_scroll)
+    {
+        m_left_scroll->GetContentPanel()->Layout();
+        m_left_scroll->UpdateScrollbar();
+    }
+    if (m_right_scroll)
+    {
+        m_right_scroll->GetContentPanel()->Layout();
+        m_right_scroll->UpdateScrollbar();
+    }
+    Layout();
+}
+
+void CADPanel::sync_origin_planes()
+{
+    if (!m_view)
+        return;
+    m_view->set_origin_planes(m_plane_xy && m_plane_xy->GetValue(), m_plane_xz && m_plane_xz->GetValue(),
+                              m_plane_yz && m_plane_yz->GetValue());
+    m_view->set_show_workplane(!m_plane_work || m_plane_work->GetValue());
+}
+
+void CADPanel::sketch_on_origin(int plane)
+{
+    if (plane == 2)
+    {
+        m_on_face = false;
+        m_plane_origin = Vec3d::Zero();
+        m_plane_x = Vec3d::UnitX();
+        m_plane_y = Vec3d::UnitZ();
+        m_plane_n = -Vec3d::UnitY();
+    }
+    else if (plane == 3)
+    {
+        m_on_face = false;
+        m_plane_origin = Vec3d::Zero();
+        m_plane_x = Vec3d::UnitY();
+        m_plane_y = Vec3d::UnitZ();
+        m_plane_n = Vec3d::UnitX();
+    }
+    else
+    {
+        sketch_on_bed();
+        return;
+    }
+    if (m_canvas)
+        m_canvas->set_reference({});
+    ensure_sketch();
+    look_at_sketch();
+    set_workbench(CADWorkbench::Sketch);
+    update_status();
 }
 
 void CADPanel::on_tool(CADTool tool)
@@ -2095,6 +3676,8 @@ void CADPanel::on_tool(CADTool tool)
 void CADPanel::set_tool(CADTool tool)
 {
     m_canvas->set_tool(tool);
+    if (m_view)
+        m_view->Refresh();
     for (auto &[t, btn] : m_tools)
     {
         const bool on = t == tool;
@@ -2113,6 +3696,10 @@ void CADPanel::update_status()
     text += wxString::Format(_L("   Sketch: %s"), sketch_label());
     if (m_on_face)
         text += _L("   Drawing on the selected face.");
+    else if (m_view && !m_view->picked_edge_ids().empty())
+        text += wxString::Format(_L("   %zu edge(s) selected. Shift-click to add."), m_view->picked_edge_ids().size());
+    else if (m_workbench == CADWorkbench::Part)
+        text += _L("   Click an edge to fillet or chamfer. Shift-click to add more.");
     else if (m_view && m_view->picked_faces().size() > 1)
         text += wxString::Format(_L("   %zu faces selected."), m_view->picked_faces().size());
     else if (m_view && m_view->selected_face() >= 0)
@@ -2164,10 +3751,12 @@ void CADPanel::open_sketch(int id)
     m_plane_x = sketch->axis_x;
     m_plane_y = sketch->axis_y;
     m_plane_n = sketch->normal;
-    m_on_face = sketch->normal.dot(Vec3d::UnitZ()) < 0.999 || sketch->origin.norm() > 0.05;
+    m_on_face = sketch->on_face;
     if (m_from_lbl)
         m_from_lbl->SetLabel(m_on_face ? _L("Offset along face (mm)") : _L("From Z (mm)"));
     m_canvas->load_document(sketch->entities, sketch->undo);
+    m_canvas->set_reference(sketch->reference);
+    sync_workplane();
 }
 
 int CADPanel::find_sketch_on_plane() const
@@ -2204,6 +3793,9 @@ int CADPanel::make_sketch(const wxString &name)
     sketch.axis_x = m_plane_x;
     sketch.axis_y = m_plane_y;
     sketch.normal = m_plane_n;
+    sketch.on_face = m_on_face;
+    if (m_canvas)
+        sketch.reference = m_canvas->reference();
     m_sketches.push_back(std::move(sketch));
     CADFeature node;
     node.kind = CADFeatureKind::Sketch;
@@ -2226,8 +3818,22 @@ int CADPanel::ensure_sketch()
     return id;
 }
 
+void CADPanel::sync_workplane()
+{
+    if (m_view)
+        m_view->set_workplane(m_plane_origin, m_plane_x, m_plane_y, m_plane_n);
+}
+
+void CADPanel::look_at_sketch()
+{
+    sync_workplane();
+    if (m_view)
+        m_view->look_at_workplane();
+}
+
 void CADPanel::sketch_on_bed()
 {
+    m_on_face = false;
     m_plane_origin = Vec3d::Zero();
     m_plane_x = Vec3d::UnitX();
     m_plane_y = Vec3d::UnitY();
@@ -2235,6 +3841,7 @@ void CADPanel::sketch_on_bed()
     if (m_canvas)
         m_canvas->set_reference({});
     ensure_sketch();
+    look_at_sketch();
     update_status();
 }
 
@@ -2252,6 +3859,7 @@ void CADPanel::sketch_on_face()
         show_error(this, _L("Select a face in the 3D view first."));
         return;
     }
+    m_on_face = true;
     m_plane_origin = origin;
     m_plane_x = axis_x;
     m_plane_y = axis_y;
@@ -2263,6 +3871,17 @@ void CADPanel::sketch_on_face()
     if (m_view)
         m_view->clear_picks();
     ensure_sketch();
+    if (CADSketch *sketch = find_sketch(m_active_sketch))
+    {
+        sketch->on_face = true;
+        sketch->origin = m_plane_origin;
+        sketch->axis_x = m_plane_x;
+        sketch->axis_y = m_plane_y;
+        sketch->normal = m_plane_n;
+        sketch->reference = outline;
+    }
+    look_at_sketch();
+    set_workbench(CADWorkbench::Sketch);
     update_status();
 }
 
@@ -2289,10 +3908,8 @@ void CADPanel::on_sketch_commit()
 {
     save_active_sketch();
     bool used = false;
-    const int last = std::min(m_tip, int(m_features.size()) - 1);
-    for (int i = 0; i <= last; ++i)
+    for (const CADFeature &feature : m_features)
     {
-        const CADFeature &feature = m_features[size_t(i)];
         if (feature.kind != CADFeatureKind::Sketch && feature.sketch_id == m_active_sketch)
             used = true;
     }
@@ -2319,7 +3936,12 @@ void CADPanel::on_history_pick()
     // Refreshing the list re-selects the tip. A second click on that same row
     // while its sketch is already open does not roll the model again.
     if (index == m_tip && feature.sketch_id == m_active_sketch)
+    {
+        if (feature.kind == CADFeatureKind::Sketch)
+            set_workbench(CADWorkbench::Sketch);
+        look_at_sketch();
         return;
+    }
     save_active_sketch();
     m_tip = index;
     if (feature.kind != CADFeatureKind::Sketch)
@@ -2329,7 +3951,10 @@ void CADPanel::on_history_pick()
         if (m_from_z)
             m_from_z->SetValue(feature.z0);
     }
+    if (feature.kind == CADFeatureKind::Sketch)
+        set_workbench(CADWorkbench::Sketch);
     open_sketch(feature.sketch_id);
+    look_at_sketch();
     wxString error;
     if (!rebuild_part(&error))
         show_error(this, error);
@@ -2400,10 +4025,14 @@ void CADPanel::publish_part()
 indexed_triangle_set feature_prism(const CADSketch &sketch, const CADFeature &feature, const ExPolygons &profile, bool overlap)
 {
     const bool cut = feature.kind == CADFeatureKind::Cut;
-    const Vec3d sweep = cut ? -sketch.normal : sketch.normal;
-    const double extra = overlap ? 0.05 : 0.0;
-    const Vec3d start = sketch.origin + sketch.normal * feature.z0 - sweep * extra;
-    return extrude_profile(profile, start, sketch.axis_x, sketch.axis_y, sweep, std::max(0.05, feature.depth + extra));
+    const Vec3d n = sketch.normal.squaredNorm() > 1e-12 ? sketch.normal.normalized() : Vec3d::UnitZ();
+    const double extra = (cut || overlap) ? 0.05 : 0.0;
+    const double depth = std::max(0.05, feature.depth);
+    // Sweep along the plane normal so the prism stays a right-handed solid.
+    // A cut occupies Depth below the face, plus a hair through the face for the boolean.
+    const Vec3d start = cut ? Vec3d(sketch.origin + n * (feature.z0 - depth))
+                            : Vec3d(sketch.origin + n * feature.z0 - n * extra);
+    return extrude_profile(profile, start, sketch.axis_x, sketch.axis_y, n, depth + extra);
 }
 
 wxString CADPanel::history_row(size_t index) const
@@ -2416,7 +4045,13 @@ wxString CADPanel::history_row(size_t index) const
         row += name;
     else
     {
-        const wxString op = feature.kind == CADFeatureKind::Cut ? wxString(_L("Cut")) : wxString(_L("Extrude"));
+        wxString op = _L("Extrude");
+        if (feature.kind == CADFeatureKind::Cut)
+            op = _L("Cut");
+        else if (feature.kind == CADFeatureKind::Fillet)
+            op = _L("Fillet");
+        else if (feature.kind == CADFeatureKind::Chamfer)
+            op = _L("Chamfer");
         row += "    " + op + wxString::Format("  %.2f mm  ", feature.depth) + name;
     }
     return row;
@@ -2468,13 +4103,98 @@ bool CADPanel::replay(int tip, indexed_triangle_set &out, wxString &error)
         const CADFeature &feature = m_features[size_t(i)];
         if (feature.kind == CADFeatureKind::Sketch)
             continue;
+        if (feature.kind == CADFeatureKind::Fillet || feature.kind == CADFeatureKind::Chamfer)
+        {
+            if (out.empty())
+            {
+                error = _L("Extrude a part before adding a fillet or chamfer.");
+                return false;
+            }
+            if (feature.edges.empty())
+            {
+                error = _L("That fillet has no edges.");
+                return false;
+            }
+            if (!m_view)
+            {
+                error = _L("The 3D view is missing.");
+                return false;
+            }
+            const bool chamfer = feature.kind == CADFeatureKind::Chamfer;
+            const double radius = std::max(0.05, feature.depth);
+            for (const auto &seg : feature.edges)
+            {
+                m_view->set_mesh(out);
+                const int eid = m_view->find_edge(seg.first, seg.second);
+                Vec3d a, b, n1, n2;
+                if (eid < 0 || !m_view->edge_info(eid, a, b, n1, n2))
+                {
+                    error = wxString::Format(_L("Feature %d: an edge is no longer on the part."), i + 1);
+                    return false;
+                }
+                indexed_triangle_set tool;
+                Vec3d keep_point = Vec3d::Zero();
+                if (!edge_blend_tool(a, b, n1, n2, radius, chamfer, out, tool, keep_point, error))
+                    return false;
+                const double before = mesh_volume(out);
+                const indexed_triangle_set saved = out;
+                TriangleMesh body(std::move(out));
+                TriangleMesh cut(std::move(tool));
+                wxString bool_err;
+                auto cut_once = [&]()
+                {
+                    if (!boolean_apply(body, cut, true, bool_err))
+                        return false;
+                    if (body.empty())
+                    {
+                        bool_err = _L("That fillet removed the whole part. Use a smaller Depth.");
+                        return false;
+                    }
+                    return true;
+                };
+                if (!cut_once())
+                {
+                    error = wxString::Format(_L("Feature %d failed.\n%s"), i + 1, bool_err);
+                    return false;
+                }
+                if (!point_in_its(body.its, keep_point))
+                {
+                    body = TriangleMesh(saved);
+                    flip_its(cut.its);
+                    bool_err.clear();
+                    if (!cut_once() || !point_in_its(body.its, keep_point))
+                    {
+                        error = _L("The fillet inverted and cut a hole. Use a smaller Depth.");
+                        return false;
+                    }
+                }
+                if (before - mesh_volume(body.its) < 0.05)
+                {
+                    error = _L("The fillet did not cut the edge. Try a larger Depth, or pick a convex edge.");
+                    return false;
+                }
+                out = std::move(body.its);
+            }
+            continue;
+        }
         const CADSketch *sketch = find_sketch(feature.sketch_id);
         if (!sketch)
         {
             error = wxString::Format(_L("Feature %d has no sketch."), i + 1);
             return false;
         }
-        const ExPolygons profile = m_canvas->regions_from(sketch->entities);
+        const ExPolygons current = m_canvas->regions_from(sketch->entities);
+        ExPolygons profile;
+        if (!feature.profile_keys.empty())
+        {
+            profile = CADCanvas::match_profile(current, feature.profile_keys);
+            if (profile.empty())
+                profile = feature.profile.empty() ? current : feature.profile;
+        }
+        else if (!feature.profile.empty())
+            profile = feature.profile;
+        else
+            profile = current;
         if (profile.empty())
         {
             error = sketch->name + _L(" has no closed shape.");
@@ -2584,6 +4304,8 @@ void CADPanel::update_preview()
         mix(uint64_t(std::llround(region.area())));
     for (int id : m_canvas->selected_regions())
         mix(uint64_t(id + 3));
+    for (int id : m_canvas->selected_entities())
+        mix(uint64_t(id + 9));
     if (sig == m_preview_sig)
         return;
     m_preview_sig = sig;
@@ -2614,7 +4336,7 @@ void CADPanel::update_preview()
                 its_merge(add, prism);
         };
         if (m_canvas->has_closed_regions())
-            ghost(m_canvas->regions(), m_plane_origin, m_plane_x, m_plane_y, m_plane_n,
+            ghost(m_canvas->feature_profile(), m_plane_origin, m_plane_x, m_plane_y, m_plane_n,
                   m_from_z ? m_from_z->GetValue() : 0.0);
         else if (m_view)
         {
@@ -2822,6 +4544,13 @@ void CADPanel::apply_feature(bool cut)
             show_error(this, _L("Close a sketch, or shift-click the faces to extrude or cut."));
             return;
         }
+        const bool subset =
+            !m_canvas->selected_regions().empty() || !m_canvas->selected_entities().empty();
+        if (subset && m_canvas->feature_profile().empty())
+        {
+            show_error(this, _L("Click inside a closed face (the circle or the square) before Extrude or Cut."));
+            return;
+        }
         jobs.push_back({m_active_sketch, z0});
     }
 
@@ -2835,6 +4564,16 @@ void CADPanel::apply_feature(bool cut)
         feature.z0 = job.z0;
         if (const CADSketch *sketch = find_sketch(job.sketch_id))
             feature.name = (cut ? wxString(_L("Cut")) : wxString(_L("Extrude"))) + " " + sketch->name;
+        if (!use_faces && m_canvas)
+        {
+            const bool subset =
+                !m_canvas->selected_regions().empty() || !m_canvas->selected_entities().empty();
+            if (subset)
+            {
+                feature.profile = m_canvas->feature_profile();
+                feature.profile_keys = m_canvas->feature_profile_keys();
+            }
+        }
         const int at = std::clamp(m_tip + 1, 0, int(m_features.size()));
         m_features.insert(m_features.begin() + at, std::move(feature));
         m_tip = at;
@@ -2866,6 +4605,79 @@ void CADPanel::apply_feature(bool cut)
     m_preview_sig = 0;
     update_preview();
     update_status();
+}
+
+void CADPanel::apply_blend(bool chamfer)
+{
+    if (m_part.empty() || !m_view)
+    {
+        show_error(this, _L("Extrude a part before adding a fillet or chamfer."));
+        return;
+    }
+    if (m_view->picked_edge_ids().empty())
+    {
+        show_error(this, _L("In the Part workstation, click an edge (shift-click to add more), then Fillet or Chamfer. Depth is the radius or distance."));
+        return;
+    }
+    Vec3d a, b, n1, n2;
+    for (int id : m_view->picked_edge_ids())
+    {
+        if (!m_view->edge_info(id, a, b, n1, n2))
+        {
+            show_error(this, _L("Pick a sharp edge where two faces meet. Hover until the edge highlights."));
+            return;
+        }
+    }
+    const double want = m_depth ? m_depth->GetValue() : 1.0;
+    if (want <= 0.05)
+    {
+        show_error(this, _L("Depth must be greater than 0. It is the fillet radius or chamfer distance."));
+        return;
+    }
+    double cap = 1e9;
+    wxString cap_err;
+    for (int id : m_view->picked_edge_ids())
+    {
+        if (!m_view->edge_info(id, a, b, n1, n2))
+            continue;
+        const double edge_cap = max_blend_radius(a, b, n1, n2, m_part, cap_err);
+        if (edge_cap < 0.06)
+        {
+            show_error(this, cap_err.empty() ? _L("There is no room to blend that edge. Try a smaller Depth.") : cap_err);
+            return;
+        }
+        cap = std::min(cap, edge_cap);
+    }
+    const double radius = std::min(want, cap);
+    if (m_depth && radius + 0.02 < want)
+        m_depth->SetValue(radius);
+    const std::vector<CADFeature> saved_features = m_features;
+    const int saved_tip = m_tip;
+    CADFeature feature;
+    feature.kind = chamfer ? CADFeatureKind::Chamfer : CADFeatureKind::Fillet;
+    feature.depth = radius;
+    feature.edges = m_view->picked_edges();
+    feature.name = chamfer ? wxString(_L("Chamfer")) : wxString(_L("Fillet"));
+    const int at = std::clamp(m_tip + 1, 0, int(m_features.size()));
+    m_features.insert(m_features.begin() + at, std::move(feature));
+    m_tip = at;
+    wxString error;
+    if (!rebuild_part(&error))
+    {
+        m_features = saved_features;
+        m_tip = saved_tip;
+        show_error(this, error);
+        refresh_history();
+        return;
+    }
+    refresh_history();
+    m_preview_sig = 0;
+    update_preview();
+    update_status();
+    if (radius + 0.02 < want)
+        show_info(this,
+                  wxString::Format(_L("Depth was reduced to %.2f mm so the blend fits the part."), radius),
+                  _L("Blend"));
 }
 
 } // namespace GUI

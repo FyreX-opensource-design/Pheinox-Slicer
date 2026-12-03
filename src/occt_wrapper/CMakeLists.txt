@@ -50,6 +50,9 @@ set(OCCT_LIBS
     TKV3d
     TKService
     TKMesh
+    TKFillet
+    TKBool
+    TKOffset
     TKBO
     TKPrim
     TKHLR

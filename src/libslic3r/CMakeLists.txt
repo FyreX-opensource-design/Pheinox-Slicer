@@ -158,6 +158,8 @@ set(SLIC3R_SOURCES
     Format/ZipperArchiveImport.cpp
     Format/STEP.hpp
     Format/STEP.cpp
+    CADKernel.hpp
+    CADKernel.cpp
     Format/SVG.hpp
     Format/SVG.cpp
     Format/PrintRequest.cpp

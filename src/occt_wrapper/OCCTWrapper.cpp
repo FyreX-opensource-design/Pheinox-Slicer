@@ -7,7 +7,10 @@
 
 #include "occtwrapper_export.h"
 
+#include <algorithm>
 #include <cassert>
+#include <cmath>
+#include <exception>
 #include <sstream>
 
 #ifdef _WIN32
@@ -36,6 +39,24 @@
 #include "BRepBuilderAPI_Sewing.hxx"
 #include "BRepAdaptor_Surface.hxx"
 #include "GeomAbs_SurfaceType.hxx"
+#include "gp_Pln.hxx"
+#include "gp_Pnt.hxx"
+#include "gp_Dir.hxx"
+#include "BRepBuilderAPI_MakePolygon.hxx"
+#include "BRepBuilderAPI_MakeFace.hxx"
+#include "BRepBuilderAPI_MakeSolid.hxx"
+#include "BRepFilletAPI_MakeFillet.hxx"
+#include "BRepFilletAPI_MakeChamfer.hxx"
+#include "TopoDS_Edge.hxx"
+#include "TopoDS_Face.hxx"
+#include "TopoDS_Shell.hxx"
+#include "TopExp.hxx"
+#include "TopTools_IndexedMapOfShape.hxx"
+#include "ShapeFix_Solid.hxx"
+#include "Poly_Triangulation.hxx"
+#include "Standard_Failure.hxx"
+#include "TopoDS_Vertex.hxx"
+#include "gp_Vec.hxx"
 
 #include "admesh/stl.h"
 #include "libslic3r/Point.hpp"
@@ -304,6 +325,244 @@ extern "C" OCCTWRAPPER_EXPORT bool load_step_internal(const char *path, OCCTResu
         return false;
     }
     return true;
+}
+
+static bool tessellate_shape(const TopoDS_Shape &shape, OCCTResult *res, std::string &error)
+{
+    try
+    {
+        BRepTools::Clean(shape);
+        IMeshTools_Parameters meshParams;
+        meshParams.Deflection = 0.05;
+        meshParams.Angle = 0.08;
+        meshParams.Relative = Standard_False;
+        meshParams.InParallel = Standard_True;
+        meshParams.MinSize = 1e-6;
+        meshParams.InternalVerticesMode = Standard_True;
+        meshParams.ControlSurfaceDeflection = Standard_True;
+        meshParams.CleanModel = Standard_True;
+        meshParams.AdjustMinSize = Standard_True;
+        meshParams.AllowQualityDecrease = Standard_True;
+        BRepMesh_IncrementalMesh mesh(shape, meshParams);
+        res->volumes.emplace_back();
+        std::vector<Vec3f> vertices;
+        std::vector<stl_facet> &facets = res->volumes.back().facets;
+        for (TopExp_Explorer anExpSF(shape, TopAbs_FACE); anExpSF.More(); anExpSF.Next())
+        {
+            const TopoDS_Shape &aFace = anExpSF.Current();
+            TopLoc_Location aLoc;
+            Handle(Poly_Triangulation) aTriangulation = BRep_Tool::Triangulation(TopoDS::Face(aFace), aLoc);
+            if (aTriangulation.IsNull() || aTriangulation->NbTriangles() == 0)
+                continue;
+            const int aNodeOffset = int(vertices.size());
+            gp_Trsf aTrsf = aLoc.Transformation();
+            for (Standard_Integer aNodeIter = 1; aNodeIter <= aTriangulation->NbNodes(); ++aNodeIter)
+            {
+                gp_Pnt aPnt = aTriangulation->Node(aNodeIter);
+                aPnt.Transform(aTrsf);
+                vertices.emplace_back(Vec3f(float(aPnt.X()), float(aPnt.Y()), float(aPnt.Z())));
+            }
+            const TopAbs_Orientation anOrientation = anExpSF.Current().Orientation();
+            for (Standard_Integer aTriIter = 1; aTriIter <= aTriangulation->NbTriangles(); ++aTriIter)
+            {
+                Poly_Triangle aTri = aTriangulation->Triangle(aTriIter);
+                Standard_Integer anId[3];
+                aTri.Get(anId[0], anId[1], anId[2]);
+                if (anOrientation == TopAbs_REVERSED)
+                    std::swap(anId[1], anId[2]);
+                stl_facet facet;
+                facet.vertex[0] = vertices[anId[0] + aNodeOffset - 1];
+                facet.vertex[1] = vertices[anId[1] + aNodeOffset - 1];
+                facet.vertex[2] = vertices[anId[2] + aNodeOffset - 1];
+                facet.normal =
+                    (facet.vertex[1] - facet.vertex[0]).cross(facet.vertex[2] - facet.vertex[1]).normalized();
+                facet.extra[0] = 0;
+                facet.extra[1] = 0;
+                facets.emplace_back(std::move(facet));
+            }
+        }
+        if (facets.empty())
+        {
+            res->volumes.pop_back();
+            error = "The result had no triangles.";
+            return false;
+        }
+        res->volumes.back().volume_name = "Part";
+        return true;
+    }
+    catch (const std::exception &ex)
+    {
+        error = ex.what();
+        return false;
+    }
+    catch (...)
+    {
+        error = "Tessellation failed.";
+        return false;
+    }
+}
+
+extern "C" OCCTWRAPPER_EXPORT bool occt_blend_internal(const OCCTBlendRequest *req, OCCTResult *res)
+{
+    if (!req || !res)
+        return false;
+    res->error_str.clear();
+    res->warning_str.clear();
+    res->volumes.clear();
+    try
+    {
+        if (req->faces.empty())
+        {
+            res->error_str = "No faces to blend.";
+            return false;
+        }
+        const double radius = std::max(0.05, req->radius);
+        BRepBuilderAPI_Sewing sewer(0.05);
+        std::vector<TopoDS_Face> built;
+        built.reserve(req->faces.size());
+        for (const OCCTBlendFace &face : req->faces)
+        {
+            if (face.outline.size() < 3)
+                continue;
+            gp_Pnt origin(face.origin[0], face.origin[1], face.origin[2]);
+            gp_Dir normal(face.normal[0], face.normal[1], face.normal[2]);
+            gp_Pln pln(origin, normal);
+            BRepBuilderAPI_MakePolygon poly;
+            for (const auto &p : face.outline)
+                poly.Add(gp_Pnt(p[0], p[1], p[2]));
+            if (!poly.IsDone())
+                continue;
+            if (!poly.FirstVertex().IsSame(poly.LastVertex()))
+                poly.Close();
+            if (!poly.IsDone())
+                continue;
+            BRepBuilderAPI_MakeFace mk_face(pln, poly.Wire(), Standard_True);
+            if (!mk_face.IsDone())
+                continue;
+            built.push_back(mk_face.Face());
+            sewer.Add(mk_face.Face());
+        }
+        if (built.empty())
+        {
+            res->error_str = "Could not build faces for the fillet.";
+            return false;
+        }
+        sewer.Perform();
+        TopoDS_Shape sewed = sewer.SewedShape();
+        TopoDS_Shape solid_shape;
+        if (sewed.ShapeType() == TopAbs_SOLID)
+            solid_shape = sewed;
+        else if (sewed.ShapeType() == TopAbs_SHELL)
+        {
+            ShapeFix_Solid fixer;
+            solid_shape = fixer.SolidFromShell(TopoDS::Shell(sewed));
+        }
+        else
+        {
+            TopExp_Explorer sh(sewed, TopAbs_SHELL);
+            if (!sh.More())
+            {
+                res->error_str = "The faces did not sew into a solid.";
+                return false;
+            }
+            ShapeFix_Solid fixer;
+            solid_shape = fixer.SolidFromShell(TopoDS::Shell(sh.Current()));
+        }
+        if (solid_shape.IsNull())
+        {
+            res->error_str = "The faces did not sew into a solid.";
+            return false;
+        }
+
+        std::vector<const OCCTBlendFace *> selected;
+        for (const OCCTBlendFace &face : req->faces)
+            if (face.selected)
+                selected.push_back(&face);
+        auto on_plane = [&](const gp_Pnt &p, const OCCTBlendFace &face)
+        {
+            const gp_Pnt o(face.origin[0], face.origin[1], face.origin[2]);
+            const gp_Dir n(face.normal[0], face.normal[1], face.normal[2]);
+            return std::abs(gp_Vec(o, p).Dot(n)) < 0.2;
+        };
+        std::vector<TopoDS_Edge> edges;
+        for (TopExp_Explorer ex(solid_shape, TopAbs_EDGE); ex.More(); ex.Next())
+        {
+            const TopoDS_Edge e = TopoDS::Edge(ex.Current());
+            TopoDS_Vertex v1, v2;
+            TopExp::Vertices(e, v1, v2);
+            if (v1.IsNull() || v2.IsNull())
+                continue;
+            const gp_Pnt a = BRep_Tool::Pnt(v1);
+            const gp_Pnt b = BRep_Tool::Pnt(v2);
+            bool hit = selected.empty();
+            for (const OCCTBlendFace *face : selected)
+            {
+                if (on_plane(a, *face) && on_plane(b, *face))
+                {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit)
+                edges.push_back(e);
+        }
+        if (edges.empty())
+        {
+            res->error_str = "No edges on the selected faces could be filleted.";
+            return false;
+        }
+        TopoDS_Shape blended;
+        if (req->chamfer)
+        {
+            BRepFilletAPI_MakeChamfer mk(solid_shape);
+            for (const TopoDS_Edge &e : edges)
+                mk.Add(radius, e);
+            mk.Build();
+            if (!mk.IsDone())
+            {
+                res->error_str = "Chamfer failed. Try a smaller distance.";
+                return false;
+            }
+            blended = mk.Shape();
+        }
+        else
+        {
+            BRepFilletAPI_MakeFillet mk(solid_shape);
+            for (const TopoDS_Edge &e : edges)
+                mk.Add(radius, e);
+            mk.Build();
+            if (!mk.IsDone())
+            {
+                res->error_str = "Fillet failed. Try a smaller radius.";
+                return false;
+            }
+            blended = mk.Shape();
+        }
+        std::string tess_err;
+        if (!tessellate_shape(blended, res, tess_err))
+        {
+            res->error_str = tess_err;
+            return false;
+        }
+        return true;
+    }
+    catch (const Standard_Failure &ex)
+    {
+        res->error_str = ex.GetMessageString();
+        if (res->error_str.empty())
+            res->error_str = req->chamfer ? "Chamfer failed." : "Fillet failed.";
+        return false;
+    }
+    catch (const std::exception &ex)
+    {
+        res->error_str = ex.what();
+        return false;
+    }
+    catch (...)
+    {
+        res->error_str = req->chamfer ? "Chamfer failed." : "Fillet failed.";
+        return false;
+    }
 }
 
 }; // namespace Slic3r
